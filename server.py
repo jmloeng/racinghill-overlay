@@ -74,7 +74,8 @@ def log(*a):
 
 def http(method, url, headers=None, body=None, timeout=60):
     """(status, bytes) — never raises for HTTP errors"""
-    data = json.dumps(body).encode() if isinstance(body, (dict, list)) else body
+    # default: numpy numbers in stats (a float32 once failed a finished overlay, 2026-11-27)
+    data = json.dumps(body, default=lambda o: o.item() if hasattr(o, "item") else str(o)).encode() if isinstance(body, (dict, list)) else body
     h = dict(headers or {})
     if isinstance(body, (dict, list)):
         h.setdefault("Content-Type", "application/json")
@@ -170,6 +171,11 @@ def safe_name(s, fallback):
 
 jobs = queue.Queue()
 state = {"running": 0}
+# BIB READING has its own queue and threads (owner 2026-11-08: two coaches × 40 videos must never make an overlay
+# wait behind them): BIB_PARALLEL readings at a time per instance, next to the one render of the main queue.
+bib_jobs = queue.Queue()
+BIB_PARALLEL = int(os.environ.get("BIB_PARALLEL") or 3)
+bib_state = {"running": 0}
 
 
 def job_seconds(job):
@@ -198,6 +204,18 @@ def segmenter():
         _seg["s"] = Segmenter(os.environ.get("OVERLAY_MODEL") or os.path.join(HERE, "model", "yolo11s-seg.onnx"),
                               threads=int(os.environ.get("OVERLAY_ORT_THREADS") or max(1, ncpu // 2)))
     return _seg["s"]
+
+
+_bib_seg_lock = threading.Lock()
+
+
+def bib_segmenter():
+    """the bib readers' own ONNX session with few threads, so 3 readings at once don't starve a render"""
+    with _bib_seg_lock:
+        if "bib" not in _seg:
+            _seg["bib"] = Segmenter(os.environ.get("OVERLAY_MODEL") or os.path.join(HERE, "model", "yolo11s-seg.onnx"),
+                                    threads=int(os.environ.get("BIB_ORT_THREADS") or 2))
+        return _seg["bib"]
 
 
 def token_left_s(token):
@@ -360,7 +378,7 @@ def run_bib_job(j):
         path = os.path.join(tmp, "v.mp4")
         if not download_bunny(j["cdnHost"], v["bunny_id"], j["referer"], path):
             return save({"status": "failed", "error": "no stream file"})
-        cands, samples = BIB.racer_crops(path, segmenter(), log=log)
+        cands, samples = BIB.racer_crops(path, bib_segmenter(), log=log)
         sets = BIB.tries(cands, samples)
         if not sets:
             return save({"status": "none", "tries": 0, "list": bool(bibs), "reason": "no racer found", "secs": round(time.time() - t0, 1)})
@@ -530,6 +548,16 @@ def worker_loop():
             state["running"] -= 1
 
 
+def bib_loop():
+    while True:
+        j = bib_jobs.get()
+        bib_state["running"] += 1
+        try:
+            run_bib_job(j)
+        finally:
+            bib_state["running"] -= 1
+
+
 # ───────────────────────── HTTP server ─────────────────────────
 
 class Handler(BaseHTTPRequestHandler):
@@ -546,7 +574,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            return self.send(200, {"ok": True, "queue": jobs.qsize(), "running": state["running"]})
+            return self.send(200, {"ok": True, "queue": jobs.qsize(), "running": state["running"],
+                                   "bib_queue": bib_jobs.qsize(), "bib_running": bib_state["running"]})
         self.send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -599,14 +628,30 @@ def _post_bib(self):
             return self.send(401, {"error": "not logged in"})
         if not rows:
             return self.send(404, {"error": "video not found"})
-        jobs.put({"kind": "bib", "videoId": vid, "supabaseUrl": sbu, "anonKey": anon, "cdnHost": cdn, "referer": ref, "token": token})
-        self.send(202, {"queued": True, "position": jobs.qsize() + state["running"]})
+        bib_jobs.put({"kind": "bib", "videoId": vid, "supabaseUrl": sbu, "anonKey": anon, "cdnHost": cdn, "referer": ref, "token": token})
+        self.send(202, {"queued": True, "position": bib_jobs.qsize() + bib_state["running"]})
     except Exception:  # noqa: BLE001
         log("bad bib request", traceback.format_exc())
         self.send(400, {"error": "bad request"})
 
 
 Handler.post_bib = _post_bib
+
+
+def keep_awake():
+    """Cloud Run shuts an instance down ~12–15 min after its last request, even mid-render (beta 2026-11-27: the
+    second of two queued GPU overlays died at 01:34, 12 min after both were posted). While there is work, ping our own
+    URL (SELF_URL; max-instances 1 → it reaches this instance) once a minute so the instance counts as busy."""
+    url = (os.environ.get("SELF_URL") or "").rstrip("/")
+    if not url:
+        return
+    while True:
+        time.sleep(60)
+        if state["running"] or jobs.qsize() or bib_state["running"] or bib_jobs.qsize():
+            try:
+                urllib.request.urlopen(f"{url}/health", timeout=20).read()
+            except Exception as e:  # noqa: BLE001
+                log(f"keep awake: {e}")
 
 
 def main():
@@ -629,6 +674,11 @@ def main():
         return
     for _ in range(int(os.environ.get("PARALLEL", "1"))):
         threading.Thread(target=worker_loop, daemon=True).start()
+    threading.Thread(target=keep_awake, daemon=True).start()
+    for _ in range(BIB_PARALLEL):
+        threading.Thread(target=bib_loop, daemon=True).start()
+    import ghost_sam                       # GPU worker (OVERLAY_SAM=1): load SAM 2 now, not when the first overlay waits
+    threading.Thread(target=ghost_sam.preload, args=(log,), daemon=True).start()
     log(f"overlay worker on :{PORT}, supabase allow-list {len(ALLOWED_SUPABASE)}, cdn allow-list {len(ALLOWED_CDN)}")
     ThreadingHTTPServer(("", PORT), Handler).serve_forever()
 

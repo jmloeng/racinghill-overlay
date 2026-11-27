@@ -1,0 +1,3 @@
+# GPU overlay worker (Dockerfile.gpu) on top of requirements.txt: SAM 2 ghost (ghost_sam.py). Same versions as the
+# local test on the PC (2026-11-27); torch comes from PyTorch's CUDA 12.6 index (see Dockerfile.gpu).
+transformers==5.21.0

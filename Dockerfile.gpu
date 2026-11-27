@@ -1,0 +1,28 @@
+# Racinghill OVERLAY worker with an NVIDIA L4 GPU (Cloud Run, europe-west1): the same worker as Dockerfile, plus PyTorch +
+# SAM 2 for the "solid" ghost (ghost_sam.py, OVERLAY_SAM=1). Built by .github/workflows/deploy-worker.yml (worker
+# overlay-gpu), which copies this file in as the Dockerfile. Cloud Run supplies the NVIDIA driver; torch brings CUDA 12.6.
+FROM python:3.13-slim AS model
+RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cpu \
+ && pip install --no-cache-dir ultralytics==8.4.188 onnx onnxslim onnxruntime==1.31.0 transformers==5.21.0
+WORKDIR /m
+ENV YOLO_CONFIG_DIR=/tmp/yolo
+RUN yolo export model=yolo11s-seg.pt format=onnx imgsz=320 simplify=True && mv yolo11s-seg.onnx yolo11s-seg-320.onnx \
+ && yolo export model=yolo11s-seg.pt format=onnx imgsz=640 simplify=True && ls -la /m
+# SAM 2.1 small (Apache-2.0) baked into the image: no download when a job starts
+RUN python -c "from transformers import Sam2VideoModel, Sam2VideoProcessor as P; n='facebook/sam2.1-hiera-small'; Sam2VideoModel.from_pretrained(n).save_pretrained('/m/sam'); P.from_pretrained(n).save_pretrained('/m/sam')" && ls -la /m/sam
+
+FROM python:3.13-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY requirements.txt requirements-gpu.txt ./
+RUN pip install --no-cache-dir torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cu126 \
+ && pip install --no-cache-dir -r requirements.txt -r requirements-gpu.txt
+COPY --from=model /m/yolo11s-seg.onnx /m/yolo11s-seg-320.onnx /app/model/
+COPY --from=model /m/sam /app/sam
+COPY overlay.py seg.py raceline.py gates.py course.py bib.py ghost_sam.py server.py ./
+RUN useradd -m worker && chown -R worker /app
+USER worker
+ENV PYTHONUNBUFFERED=1 OVERLAY_SAM=1 SAM_MODEL_DIR=/app/sam HF_HUB_OFFLINE=1
+EXPOSE 8080
+CMD ["python", "server.py"]

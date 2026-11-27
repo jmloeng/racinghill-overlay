@@ -1,0 +1,243 @@
+"""SAM 2 cut-out of the ghost racer (OVERLAY, video 2).
+
+Owner + William chose the "solid" ghost on 2026-11-08 (test-results/ghost-styles/): a sharp SAM 2 cut-out of the racer
+(body, skis and poles) at 90 %, a soft dark shadow round it, no coloured outline. The YOLO mask used before is coarse
+and loses the skis. Here:
+  1. overlay.render() runs YOLO on every B frame first (it needs that anyway) and hands the boxes in.
+  2. pick_prompt(): one clear frame of the racer (big, confident, not cut by the picture edge).
+  3. track(): SAM 2 (facebook/sam2.1-hiera-small via transformers) follows that racer forwards and backwards from the
+     prompt frame, prompted with the racer's box widened for the skis.
+  4. A frame where SAM 2 lost the racer or drifted onto someone else (no overlap with YOLO's racer) uses the YOLO mask.
+
+Needs torch + transformers (requirements-gpu.txt). GPU (Cloud Run NVIDIA L4) when there is one, else CPU (~0.7 s per
+frame on a 16-thread PC). Switched on with OVERLAY_SAM=1; any SAM failure falls back to the YOLO ghost, never fails the
+overlay. Apache-2.0 model (Meta).
+"""
+import os
+import time
+
+import cv2
+import numpy as np
+
+SAM_MODEL = os.environ.get("SAM_MODEL") or "facebook/sam2.1-hiera-small"
+SAM_MAX_SIDE = int(os.environ.get("SAM_MAX_SIDE") or 1280)   # frames kept for SAM (JPEG in memory) are at most this big
+
+_m = {}
+
+
+def enabled():
+    return os.environ.get("OVERLAY_SAM") == "1"
+
+
+def _load(log=print):
+    if "model" in _m:
+        return _m
+    import torch
+    from transformers import Sam2VideoModel, Sam2VideoProcessor
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    dtype = torch.float32
+    if dev == "cuda" and os.environ.get("SAM_DTYPE", "bfloat16") == "bfloat16":
+        dtype = torch.bfloat16
+    if dev == "cpu":
+        torch.set_num_threads(int(os.environ.get("OVERLAY_THREADS") or 0) or os.cpu_count() or 4)
+    t0 = time.time()
+    path = os.environ.get("SAM_MODEL_DIR") or SAM_MODEL
+    model = Sam2VideoModel.from_pretrained(path).to(dev, dtype=dtype).eval()
+    proc = Sam2VideoProcessor.from_pretrained(path)
+    _m.update(model=model, proc=proc, dev=dev, dtype=dtype, torch=torch)
+    log(f"sam: {path} on {dev} {str(dtype).replace('torch.', '')}, loaded in {time.time() - t0:.1f}s")
+    return _m
+
+
+def preload(log=print):
+    """load the model at worker start so the first overlay doesn't wait (ignored when it fails)"""
+    if enabled():
+        try:
+            _load(log)
+        except Exception as e:  # noqa: BLE001
+            log(f"sam: preload failed: {e}")
+
+
+class FrameStore:
+    """B frames for SAM, JPEG-compressed in memory (a 40 s 1080p clip as raw frames would need ~7 GB)."""
+
+    def __init__(self, w, h):
+        self.s = min(1.0, SAM_MAX_SIDE / max(w, h))
+        self.frames = {}
+
+    def add(self, j, frame):
+        if j in self.frames:
+            return
+        f = frame if self.s >= 1 else cv2.resize(frame, None, fx=self.s, fy=self.s, interpolation=cv2.INTER_AREA)
+        self.frames[j] = cv2.imencode(".jpg", f, [cv2.IMWRITE_JPEG_QUALITY, 93])[1]
+
+    def get(self, j):
+        return cv2.imdecode(self.frames[j], cv2.IMREAD_COLOR)
+
+
+def pick_prompt(yolo, wB, hB):
+    """yolo: {j: (box_full, conf)}. The frame where the racer is seen best: confident, big, not touching the edge."""
+    best = None
+    edge = 0.015
+    for j, (bx, conf) in yolo.items():
+        x0, y0, x1, y1 = [float(v) for v in bx]
+        if x0 < edge * wB or y0 < edge * hB or x1 > (1 - edge) * wB or y1 > (1 - edge) * hB:
+            continue
+        if conf < 0.45:
+            continue
+        score = (y1 - y0) * (0.5 + conf)
+        if best is None or score > best[0]:
+            best = (score, j)
+    if best is None and yolo:
+        best = (0, max(yolo, key=lambda j: yolo[j][1]))
+    return None if best is None else best[1]
+
+
+def ski_box(bx, wB, hB):
+    """racer box widened for the skis (sideways + below the boots), as in the 2026-11-08 test"""
+    x0, y0, x1, y1 = [float(v) for v in bx]
+    w, h = x1 - x0, y1 - y0
+    return [max(0.0, x0 - 0.25 * w), max(0.0, y0), min(wB - 1.0, x1 + 0.25 * w), min(hB - 1.0, y1 + 0.15 * h)]
+
+
+def track(store, order_all, jp, box_full, log=print):
+    """SAM 2 from frame jp (prompt = box, full px) forwards and backwards over `order_all` (frame numbers).
+    Returns {j: (mask uint8 crop, x0, y0) in store pixels} (missing = SAM saw nothing)."""
+    m = _load(log)
+    torch, model, proc, dev, dtype = m["torch"], m["model"], m["proc"], m["dev"], m["dtype"]
+    s = store.s
+    box = [v * s for v in box_full]
+    res = {}
+    t0 = time.time()
+
+    def run(order):
+        sess = proc.init_video_session(inference_device=dev, dtype=dtype)
+        for k, j in enumerate(order):
+            rgb = cv2.cvtColor(store.get(j), cv2.COLOR_BGR2RGB)
+            inp = proc(images=rgb, device=dev, return_tensors="pt")
+            if k == 0:
+                proc.add_inputs_to_inference_session(inference_session=sess, frame_idx=0, obj_ids=1,
+                                                     input_boxes=[[box]], original_size=inp.original_sizes[0])
+            with torch.inference_mode():
+                o = model(inference_session=sess, frame=inp.pixel_values[0].to(dtype))
+            mk = proc.post_process_masks([o.pred_masks.float()], original_sizes=inp.original_sizes, binarize=False)[0][0, 0]
+            mk = (torch.sigmoid(mk).cpu().numpy() * 255).astype(np.uint8)
+            ys, xs = np.nonzero(mk > 30)
+            if len(xs):
+                x0, y0, x1, y1 = xs.min(), ys.min(), xs.max() + 1, ys.max() + 1
+                res[j] = (mk[y0:y1, x0:x1].copy(), int(x0), int(y0))
+
+    fw = [j for j in order_all if j >= jp]
+    bw = [j for j in reversed(order_all) if j <= jp]
+    run(fw)
+    if len(bw) > 1:
+        run(bw)
+    return res
+
+
+def iou(a, b):
+    x0, y0 = max(a[0], b[0]), max(a[1], b[1])
+    x1, y1 = min(a[2], b[2]), min(a[3], b[3])
+    i = max(0.0, x1 - x0) * max(0.0, y1 - y0)
+    u = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i
+    return i / u if u > 0 else 0.0
+
+
+def to_full(sam_item, s, wB, hB):
+    """(mask crop, x0, y0) in store px → (mask crop, x0, y0, box) in full B px, like overlay.segment()"""
+    mk, x0, y0 = sam_item
+    if s < 1:
+        h, w = mk.shape
+        X0, Y0 = int(round(x0 / s)), int(round(y0 / s))
+        W, H = max(1, int(round(w / s))), max(1, int(round(h / s)))
+        W, H = min(W, wB - X0), min(H, hB - Y0)
+        if W <= 0 or H <= 0:
+            return None
+        mk = cv2.resize(mk, (W, H), interpolation=cv2.INTER_LINEAR)
+        x0, y0 = X0, Y0
+    ys, xs = np.nonzero(mk > 100)
+    if len(xs) < 20:
+        return None
+    box = np.float32([xs.min() + x0, ys.min() + y0, xs.max() + x0 + 1, ys.max() + y0 + 1])
+    return mk, x0, y0, box
+
+
+def _centre(b):
+    return (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+
+
+def ghost_masks(store, yolo_res, wB, hB, log=print, ref=None):
+    """All B frames in `store`: SAM 2 mask where it is sure and agrees with YOLO's racer, else the YOLO mask.
+    yolo_res: {j: (mask, x0, y0, box, conf) or None}. ref(j) → the racer's (x, y) in B px from the AI ZOOM track, or None.
+    Returns ({j: seg_res or None}, stats)."""
+    order = sorted(store.frames)
+    yolo = {j: (r[3], r[4]) for j, r in yolo_res.items() if r is not None}
+    out = {j: (r[:4] if r is not None else None) for j, r in yolo_res.items()}
+    st = {"sam": 0, "yolo": 0, "none": 0, "lost": 0, "drift": 0, "small": 0}
+    dbg = []          # drift rejections: [frame, iou, SAM box, YOLO box] (checked by hand while tuning)
+    # A fresh prompt every CHUNK frames (~2 s): one prompt for a whole 20 s clip lost the racer in 418 of 500 frames
+    # (beta 2026-11-27, slalom from far away) — SAM 2 drops a small racer that turns away or is hidden by spray.
+    chunk = int(os.environ.get("SAM_CHUNK") or 50)
+    t0 = time.time()
+    sam, prompts, hp = {}, [], {}
+    for c0 in range(0, len(order), chunk):
+        part = order[c0:c0 + chunk]
+        yp = {j: yolo[j] for j in part if j in yolo}
+        jp = pick_prompt(yp, wB, hB)
+        if jp is None:
+            continue
+        prompts.append(int(jp))
+        sam.update(track(store, part, jp, ski_box(yolo[jp][0], wB, hB), log))
+        for j in part:
+            hp[j] = yolo[jp][0][3] - yolo[jp][0][1]
+    if not prompts:
+        log("sam: no clear frame of the racer to start from — YOLO ghost")
+        return out, {"sam_pct": 0}
+    log(f"sam: {len(sam)}/{len(order)} frames, {len(prompts)} prompts, {time.time() - t0:.1f}s "
+        f"({(time.time() - t0) / max(1, len(order)):.2f}s/frame)")
+    for j in order:
+        r = to_full(sam[j], store.s, wB, hB) if j in sam else None
+        y = yolo_res.get(j)
+        if r is None:
+            st["lost"] += 1
+        if r is not None and y is not None:
+            # drifted onto someone else? Only when SAM and YOLO disagree, and then whoever is nearer the racer's track
+            # wins (no track: YOLO). Two racers in the picture (2026-11-27 beta test): YOLO's pick jumped, SAM's didn't.
+            ov = iou(r[3], y[3])
+            p = ref(j) if (ov < 0.08 and ref) else None
+            if p is not None:
+                ds, dy_ = (np.hypot(*np.subtract(_centre(r[3]), p)), np.hypot(*np.subtract(_centre(y[3]), p)))
+                if ds <= dy_:
+                    ov = 1.0                    # SAM is on the tracked racer: keep it
+            if ov < 0.08:
+                dbg.append([int(j), round(float(ov), 3)] + [round(float(v)) for v in r[3]] + [round(float(v)) for v in y[3]])
+                r = None
+                st["drift"] += 1
+        if r is not None:
+            h = r[3][3] - r[3][1]
+            if y is not None and j in hp and h < 0.25 * hp[j]:
+                r = None                        # shrunk to a part of the racer
+                st["small"] += 1
+        if r is None and y is not None and ref:
+            # YOLO fallback far from the racer's track = someone else (a coach in a group the racer skis past,
+            # beta 2026-11-27): no ghost is better than the wrong person
+            p = ref(j)
+            if p is not None:
+                bh = y[3][3] - y[3][1]
+                if np.hypot(*np.subtract(_centre(y[3]), p)) > max(2.0 * bh, 0.1 * wB):
+                    out[j] = y = None
+                    st["off_track"] = st.get("off_track", 0) + 1
+        if r is not None:
+            out[j] = r
+            st["sam"] += 1
+        elif y is not None:
+            st["yolo"] += 1
+        else:
+            st["none"] += 1
+    n = max(1, len(order))
+    stats = {"sam_pct": round(100 * st["sam"] / n, 1), "sam_yolo_pct": round(100 * st["yolo"] / n, 1),
+             "sam_s": round(time.time() - t0, 1), "sam_device": _m.get("dev"), "sam_dtype": str(_m.get("dtype")).replace("torch.", ""),
+             "sam_lost": st["lost"], "yolo_off_track": st.get("off_track", 0), "sam_drift": st["drift"], "sam_small": st["small"], "sam_prompts": prompts,
+             "sam_frames": n, "sam_dbg": dbg[:120]}
+    log(f"sam: ghost from SAM {st['sam']}, YOLO {st['yolo']}, none {st['none']} of {n}")
+    return out, stats

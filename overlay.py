@@ -1,6 +1,8 @@
 """Ghost-run OVERLAY renderer (Racinghill). Production version of scripts/overlay-test (feasibility test 2026-10-25).
 
 Run A is the main video; run B's skier is cut out and drawn over A as a see-through "ghost" with a thin cyan outline.
+With OVERLAY_SAM=1 (GPU worker, ghost_sam.py): the "solid" ghost owner + William chose 2026-11-08 — SAM 2 cut-out incl.
+skis at 90 %, soft dark shadow, no outline.
 One pass over both videos, constant memory:
   1. Align every frame: SIFT on the background (skier masked out with the AI ZOOM track, videos.track), RANSAC
      homography B -> A. Frame-to-frame optical flow inside each video predicts the next alignment; the direct match pulls
@@ -28,11 +30,13 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from seg import Segmenter, crop_at, letterbox, SIZE
+import ghost_sam
 
 WORK = 960              # feature work resolution (longest side)
 MAX_SECONDS = 40        # longest overlay
 OUT_MAX_W = 1920        # output never larger than 1080p
 GHOST_ALPHA = 0.7
+SOLID_ALPHA = 0.9       # "solid" ghost (SAM 2): 90 %, soft shadow, no outline
 CYAN = (255, 230, 0)    # BGR
 BLUE_LINE = (255, 130, 0)  # BGR, the ghost (outline, label, race line) when race lines are on
 RED_LINE = (29, 0, 232)    # BGR, video 1's race line
@@ -276,6 +280,21 @@ def edge_arrow(frame, cx, cy, scale):
     cv2.addWeighted(ov, 0.8, frame, 0.2, 0, frame)
 
 
+def _disc(r):
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+
+
+def solid_ghost(roi, g, m, oH):
+    """the "solid" ghost (2026-11-08 style test): cut-out at 90 %, soft dark shadow round it, no coloured outline.
+    roi: output pixels (changed in place), g: warped ghost pixels, m: warped mask 0..255 (same size)."""
+    a = cv2.GaussianBlur(m.astype(np.float32) / 255.0, (0, 0), 0.8)
+    sh = cv2.GaussianBlur(cv2.dilate(a, _disc(max(2, oH // 360))), (0, 0), max(2, oH // 300))[..., None]
+    a3 = a[..., None]
+    out = roi.astype(np.float32) * (1 - 0.35 * sh)
+    out = out * (1 - SOLID_ALPHA * a3) + g.astype(np.float32) * SOLID_ALPHA * a3
+    roi[:] = np.clip(out, 0, 255).astype(np.uint8)
+
+
 # ───────────────────────── same spot? ─────────────────────────
 
 # Also hits same-spot runs with too little background to match (fog, flat light, a tight zoom following the racer:
@@ -443,15 +462,61 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
             dist = float(np.hypot(cx - exp[0], cy - exp[1]))
             score = dist - 40 * conf
             if best is None or score < best[0]:
-                best = (score, m, bx, dist)
+                best = (score, m, bx, dist, conf)
         if best is None or best[3] >= lim:
             return None
-        _, m, bx, _ = best
+        _, m, bx, _, cf = best
         hgt = bx[3] - bx[1]
         r_ = max(3, int(hgt * 0.06))
         m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r_ + 1, 2 * r_ + 1)))
         m = cv2.GaussianBlur(m, (0, 0), max(1.5, r_ / 2))
-        return m, x0, y0, bx
+        return m, x0, y0, bx, float(cf)
+
+    # ── SAM 2 ghost: YOLO over every B frame first (also the fallback), then SAM 2 follows the racer ──
+    sam_res, sam_stats = None, {}
+    solid = ghost_sam.enabled()
+    if solid:
+        try:
+            T1 = time.time()
+            RB2 = Reader(b_path)
+            store = ghost_sam.FrameStore(wB, hB)
+            yolo_res = {}
+            for k in range(total):
+                fb, ib, newb = RB2.at(start_b + k * step / fps_in)
+                if fb is None:
+                    if ib >= 0 and RB2.ended:
+                        break
+                    continue
+                if ib in yolo_res:
+                    continue
+                r = segment(fb, ib / RB2.fps)
+                yolo_res[ib] = r
+                store.add(ib, fb)
+                if r is not None:
+                    bx = r[3]
+                    seg_prev, seg_age = ((bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2), 0
+                else:
+                    seg_age += 1
+                if progress and k % 20 == 0:
+                    progress(0.1 * k / total if not lines else 0.5 + 0.05 * k / total)
+            RB2.cap.release()
+            seg_prev, seg_age = None, 99
+            log(f"sam: YOLO pre-pass {len(yolo_res)} B frames, {sum(v is not None for v in yolo_res.values())} with the racer, {time.time() - T1:.1f}s")
+            fpsB = RB.fps
+
+            def ref(j):
+                tp = track_pos(track_b, j / fpsB)
+                return None if tp is None else (tp[0] * wB, tp[1] * hB)
+            sam_res, sam_stats = ghost_sam.ghost_masks(store, yolo_res, wB, hB, log=log, ref=ref)
+            sam_stats["sam_total_s"] = round(time.time() - T1, 1)
+            del store
+        except Exception as e:  # noqa: BLE001  never fail the overlay because of SAM: YOLO ghost (solid look)
+            log(f"sam: failed, YOLO ghost instead: {type(e).__name__}: {e}")
+            sam_res, sam_stats = None, {"sam_error": f"{type(e).__name__}: {e}"[:200]}
+            seg_prev, seg_age = None, 99
+        if progress:
+            base = 0.5 if lines else 0.0
+            p_render = lambda p: progress(base + 0.1 + (0.9 - base) * p if not lines else 0.6 + 0.4 * p)  # noqa: E731
 
     try:
         while True:
@@ -470,7 +535,11 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
             # ── parallel per-frame work ──
             ga = pool.submit(prep_gray, fa, sA)
             gb = pool.submit(prep_gray, fb, sB) if (fb is not None and newb) else None
-            sg = pool.submit(segment, fb, tb) if (fb is not None and newb) else None
+            if sam_res is not None:
+                sg = None
+                seg_res_sam = sam_res.get(ib) if fb is not None else None
+            else:
+                sg = pool.submit(segment, fb, tb) if (fb is not None and newb) else None
             ga = ga.result()
             posA = track_pos(track_a, ta)
             maskA = skier_mask(ga.shape, posA)
@@ -484,7 +553,10 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
                 maskB = skier_mask(gbv.shape, posB, boxB)
                 fB = pool.submit(sift_feats, gbv, maskB)
                 flB = pool.submit(flow_h, prevB[0], gbv, prevB[1]) if (prevB is not None and an_a is None) else None
-            seg_res = sg.result() if sg is not None else (seg_res_prev if fb is not None else None)
+            if sam_res is not None:
+                seg_res = seg_res_sam
+            else:
+                seg_res = sg.result() if sg is not None else (seg_res_prev if fb is not None else None)
 
             # ── alignment (sequential fusion, as in align.py) ──
             MA = flA.result() if flA is not None else None
@@ -533,6 +605,8 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
                 prevB = (gbv, maskB)
 
             # racer tracking state
+            if sam_res is not None and seg_res is not None:
+                last_box_B = seg_res[3]
             if sg is not None:
                 if seg_res is not None:
                     bx = seg_res[3]
@@ -554,7 +628,7 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
                 gap = delta.step(k, scale_mat(so),
                                  (to_out_from_Awork @ H @ from_Bfull_to_Bwork) if H is not None else None, oH)
             if H is not None and seg_res is not None:
-                m, x0, y0, bx = seg_res
+                m, x0, y0, bx = seg_res[:4]
                 Hf = to_out_from_Awork @ H @ from_Bfull_to_Bwork            # B full px → output px
                 ys, xs = np.nonzero(m > 8)
                 if len(xs):
@@ -565,7 +639,8 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
                     dx0, dy0 = np.floor(d.min(0)).astype(int)
                     dx1, dy1 = np.ceil(d.max(0)).astype(int)
                     cx, cy = d.mean(0)
-                    ex0, ey0, ex1, ey1 = max(0, dx0 - 2), max(0, dy0 - 2), min(oW, dx1 + 2), min(oH, dy1 + 2)
+                    pad = max(6, oH // 90) if solid else 2           # room for the solid ghost's shadow
+                    ex0, ey0, ex1, ey1 = max(0, dx0 - pad), max(0, dy0 - pad), min(oW, dx1 + pad), min(oH, dy1 + pad)
                     if ex1 - ex0 > 2 and ey1 - ey0 > 2 and (dx1 - dx0) < 3 * oW:
                         # warp only the racer's region: B crop → output ROI
                         Hroi = translate(-ex0, -ey0) @ Hf @ translate(bx0, by0)
@@ -575,9 +650,14 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
                         wB_ = cv2.warpPerspective(srcB, Hroi, size, flags=cv2.INTER_LINEAR)
                         wM = cv2.warpPerspective(srcM, Hroi, size, flags=cv2.INTER_LINEAR)
                         roi = frame[ey0:ey1, ex0:ex1]
-                        a = wM.astype(np.float32)[..., None] / 255.0 * GHOST_ALPHA
-                        roi[:] = (roi * (1 - a) + wB_ * a).astype(np.uint8)
-                        cnts, _ = cv2.findContours((wM > 100).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                        if solid:
+                            solid_ghost(roi, wB_, wM, oH)
+                            st["ghost"] += 1
+                            cnts = None
+                        else:
+                            a = wM.astype(np.float32)[..., None] / 255.0 * GHOST_ALPHA
+                            roi[:] = (roi * (1 - a) + wB_ * a).astype(np.uint8)
+                            cnts, _ = cv2.findContours((wM > 100).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                         if cnts:
                             ov = roi.copy()
                             cv2.drawContours(ov, cnts, -1, ghost_col, max(2, int(2 * ui)), cv2.LINE_AA)
@@ -631,6 +711,8 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
         "ghost_pct": round(100 * st["ghost"] / with_b, 1), "render_s": round(time.time() - T0, 1),
         "size": [oW, oH], "cpus": ncpu,
     }
+    if solid:
+        stats.update(ghost="solid", **sam_stats)
     if lineA is not None:
         stats.update(lines=True, line_a_pct=round(100 * lineA.drawn / n, 1), line_b_pct=round(100 * lineB.drawn / n, 1),
                      tail=[lineA.tail, lineB.tail], gap_s=st.get("gap"))
