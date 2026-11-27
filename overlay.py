@@ -312,6 +312,28 @@ def standing(speed, k, fps):
     return len(win) >= 3 and max(win) < 0.5
 
 
+class StillCheck:
+    """does the person drawn (ghost / dot) stand still on the snow? Its feet now vs 0.5 s ago, carried by the camera
+    motion of the race-line analysis (Hs). Racers move ≥ 1 body height/s; standing coaches ~0. Measures the person
+    actually drawn, not the one the race-line analysis follows (beta 2026-11-27: those differed for a moment)."""
+
+    def __init__(self, Hs, fps):
+        self.Hs, self.fps, self.feet = Hs, fps, {}
+
+    def still(self, k, box):
+        from raceline import apply, chain
+        if self.Hs is None or box is None:
+            return False
+        foot, h = ((box[0] + box[2]) / 2, box[3]), max(10.0, box[3] - box[1])
+        self.feet[k] = foot
+        back = max(1, int(0.5 * self.fps))
+        j = next((j for j in range(k - back, k - back - 4, -1) if j in self.feet), None)
+        if j is None or j < 0:
+            return False
+        p = apply(chain(self.Hs, j, k), self.feet[j])
+        return np.hypot(foot[0] - p[0], foot[1] - p[1]) / h * self.fps / (k - j) < 0.5
+
+
 class HeadDot:
     """small coloured dot over a racer's head (owner 2026-11-27: same red / blue as the names), glides instead of
     jumping, stays 0.3 s after the racer is lost, then goes."""
@@ -521,15 +543,12 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
         return m, x0, y0, bx, float(cf)
 
     a_prev = [None, 99]           # racer A's last centre (full px), frames since
+    still_a = StillCheck(an_a["Hs"] if an_a is not None else None, fps)
+    still_b = StillCheck(an_b["Hs"] if an_b is not None else None, fps)
 
     def find_a(fa, k, ta):
         """racer A's head (full A px) for the dot: YOLO round the race-line box / AI ZOOM track / last seen"""
         exp, lim = None, 0
-        if lineA is not None and standing(lineA.speed, k, fps):
-            # the race-line analysis followed someone standing still (racer hidden behind a knoll, beta 2026-11-27
-            # Christian vs Karl Johan 11–13 s: both dots sat on a coach) — no dot rather than the wrong person
-            a_prev[1] += 1
-            return None
         if an_a is not None and an_a["boxes"][k] is not None:
             bx = an_a["boxes"][k]
             exp, lim = ((bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2), 0.6 * (bx[3] - bx[1]) + 30
@@ -553,6 +572,10 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
             return None
         _, m, bx = best
         a_prev[0], a_prev[1] = ((bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2), 0
+        if still_a.still(k, bx) or (lineA is not None and standing(lineA.speed, k, fps)):
+            # someone standing still (racer hidden behind a knoll, beta 2026-11-27 Christian vs Karl Johan 11–13 s:
+            # both dots sat on a coach) — no dot rather than the wrong person
+            return None
         return head_top(m, x0, y0)
 
     # ── SAM 2 ghost: YOLO over every B frame first (also the fallback), then SAM 2 follows the racer ──
@@ -712,7 +735,9 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
                 gap = delta.step(k, scale_mat(so),
                                  (to_out_from_Awork @ H @ from_Bfull_to_Bwork) if H is not None else None, oH)
             ghost_head = None
-            if seg_res is not None and lineB is not None and an_b["boxes"][k] is not None and standing(lineB.speed, k, fps)                     and ghost_sam.iou(seg_res[3], an_b["boxes"][k]) > 0.2:
+            if seg_res is not None and fb is not None and (still_b.still(k, seg_res[3]) or (
+                    lineB is not None and an_b["boxes"][k] is not None and standing(lineB.speed, k, fps)
+                    and ghost_sam.iou(seg_res[3], an_b["boxes"][k]) > 0.2)):
                 seg_res = None            # the ghost would be someone standing still (a coach), not the racer
                 st["ghost_still"] = st.get("ghost_still", 0) + 1
             if H is not None and seg_res is not None:
