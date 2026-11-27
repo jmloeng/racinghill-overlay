@@ -1,7 +1,7 @@
 """SAM 2 cut-out of the ghost racer (OVERLAY, video 2).
 
 Owner + William chose the "solid" ghost on 2026-11-08 (test-results/ghost-styles/): a sharp SAM 2 cut-out of the racer
-(body, skis and poles) at 90 %, a soft dark shadow round it, no coloured outline. The YOLO mask used before is coarse
+(body, skis and poles) at 90 %, no coloured outline (the soft shadow was dropped 2026-11-27). The YOLO mask used before is coarse
 and loses the skis. Here:
   1. overlay.render() runs YOLO on every B frame first (it needs that anyway) and hands the boxes in.
   2. pick_prompt(): one clear frame of the racer (big, confident, not cut by the picture edge).
@@ -20,7 +20,13 @@ import cv2
 import numpy as np
 
 SAM_MODEL = os.environ.get("SAM_MODEL") or "facebook/sam2.1-hiera-small"
-SAM_MAX_SIDE = int(os.environ.get("SAM_MAX_SIDE") or 1280)   # frames kept for SAM (JPEG in memory) are at most this big
+SAM_MAX_SIDE = int(os.environ.get("SAM_MAX_SIDE") or 1920)   # frames kept for SAM (JPEG in memory) are at most this big
+# SAM 2 sees its picture at 1024 px and makes masks at 1/4 of that: on a whole 1080p frame one mask point is ~7 px,
+# so a 3–5 px pole vanished (Birk/Bakkevig 2026-11-27, owner: "I only see Birk's poles"). Now SAM gets a square
+# crop round the racer, CROP_K × the racer's height (at least CROP_MIN px), moving with the racer.
+CROP_K = float(os.environ.get("SAM_CROP_K") or 2.6)
+BOX_SIDE = float(os.environ.get("SAM_BOX_SIDE") or 0.8)
+CROP_MIN = int(os.environ.get("SAM_CROP_MIN") or 320)
 
 _m = {}
 
@@ -94,38 +100,75 @@ def pick_prompt(yolo, wB, hB):
 
 
 def ski_box(bx, wB, hB):
-    """racer box widened for the skis (sideways + below the boots), as in the 2026-11-08 test"""
+    """racer box widened for skis and poles. ±25 % sideways (2026-11-08 test) left the poles out (Birk/Bakkevig
+    2026-11-27); ±80 % + a bit above the head takes both poles in, without the gate poles next to the racer."""
     x0, y0, x1, y1 = [float(v) for v in bx]
     w, h = x1 - x0, y1 - y0
-    return [max(0.0, x0 - 0.25 * w), max(0.0, y0), min(wB - 1.0, x1 + 0.25 * w), min(hB - 1.0, y1 + 0.15 * h)]
+    k = BOX_SIDE
+    return [max(0.0, x0 - k * w), max(0.0, y0 - 0.1 * h), min(wB - 1.0, x1 + k * w), min(hB - 1.0, y1 + 0.15 * h)]
 
 
-def track(store, order_all, jp, box_full, log=print):
+def crop_plan(part, yolo, wB, hB, s, ref=None):
+    """square crop per frame (store px) round the racer: {j: (x0, y0, side)}. Centres from YOLO's racer (gaps filled
+    in between), smoothed so the crop glides; one side for the whole chunk."""
+    hs = [yolo[j][0][3] - yolo[j][0][1] for j in part if j in yolo]
+    if not hs:
+        return None
+    W, H = wB * s, hB * s
+    side = int(min(min(W, H), max(CROP_MIN, CROP_K * float(np.percentile(hs, 90)) * s)))
+    if side >= 0.9 * min(W, H):
+        return None                                  # racer big in the picture anyway: whole frame
+    known = [(i, _centre(yolo[j][0])) for i, j in enumerate(part) if j in yolo]
+    xs, ys = [], []
+    for i, j in enumerate(part):
+        ks = [k for k, _ in known]
+        known_i = (float(np.interp(i, ks, [c[0] for _, c in known])), float(np.interp(i, ks, [c[1] for _, c in known])))
+        xs.append(known_i[0] * s)
+        ys.append(known_i[1] * s)
+    n = 5
+    ker = np.ones(2 * n + 1) / (2 * n + 1)
+    xs = np.convolve(np.pad(xs, n, mode="edge"), ker, mode="valid")
+    ys = np.convolve(np.pad(ys, n, mode="edge"), ker, mode="valid")
+    plan = {}
+    for i, j in enumerate(part):
+        x0 = int(np.clip(xs[i] - side / 2, 0, W - side))
+        y0 = int(np.clip(ys[i] - side / 2, 0, H - side))
+        plan[j] = (x0, y0, side)
+    return plan
+
+
+def track(store, order_all, jp, box_full, log=print, plan=None):
     """SAM 2 from frame jp (prompt = box, full px) forwards and backwards over `order_all` (frame numbers).
+    plan: {j: (x0, y0, side)} crop per frame in store px (crop_plan) or None = whole frame.
     Returns {j: (mask uint8 crop, x0, y0) in store pixels} (missing = SAM saw nothing)."""
     m = _load(log)
     torch, model, proc, dev, dtype = m["torch"], m["model"], m["proc"], m["dev"], m["dtype"]
     s = store.s
-    box = [v * s for v in box_full]
     res = {}
-    t0 = time.time()
 
     def run(order):
         sess = proc.init_video_session(inference_device=dev, dtype=dtype)
         for k, j in enumerate(order):
-            rgb = cv2.cvtColor(store.get(j), cv2.COLOR_BGR2RGB)
+            img = store.get(j)
+            cx0 = cy0 = 0
+            if plan is not None:
+                cx0, cy0, side = plan[j]
+                img = img[cy0:cy0 + side, cx0:cx0 + side]
+            rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
             inp = proc(images=rgb, device=dev, return_tensors="pt")
             if k == 0:
+                box = [box_full[0] * s - cx0, box_full[1] * s - cy0, box_full[2] * s - cx0, box_full[3] * s - cy0]
                 proc.add_inputs_to_inference_session(inference_session=sess, frame_idx=0, obj_ids=1,
                                                      input_boxes=[[box]], original_size=inp.original_sizes[0])
             with torch.inference_mode():
                 o = model(inference_session=sess, frame=inp.pixel_values[0].to(dtype))
             mk = proc.post_process_masks([o.pred_masks.float()], original_sizes=inp.original_sizes, binarize=False)[0][0, 0]
-            mk = (torch.sigmoid(mk).cpu().numpy() * 255).astype(np.uint8)
+            # sharper edge: probability 0.25..0.75 → 0..1 (thin poles sit near 0.5 and looked half see-through)
+            mk = (np.clip((torch.sigmoid(mk).float().cpu().numpy() - 0.25) * 2.0, 0, 1) * 255).astype(np.uint8)
             ys, xs = np.nonzero(mk > 30)
             if len(xs):
                 x0, y0, x1, y1 = xs.min(), ys.min(), xs.max() + 1, ys.max() + 1
-                res[j] = (mk[y0:y1, x0:x1].copy(), int(x0), int(y0))
+                res[j] = (mk[y0:y1, x0:x1].copy(), int(x0) + cx0, int(y0) + cy0)
 
     fw = [j for j in order_all if j >= jp]
     bw = [j for j in reversed(order_all) if j <= jp]
@@ -179,7 +222,7 @@ def ghost_masks(store, yolo_res, wB, hB, log=print, ref=None):
     # (beta 2026-11-27, slalom from far away) — SAM 2 drops a small racer that turns away or is hidden by spray.
     chunk = int(os.environ.get("SAM_CHUNK") or 50)
     t0 = time.time()
-    sam, prompts, hp = {}, [], {}
+    sam, prompts, hp, crops = {}, [], {}, []
     for c0 in range(0, len(order), chunk):
         part = order[c0:c0 + chunk]
         yp = {j: yolo[j] for j in part if j in yolo}
@@ -187,7 +230,10 @@ def ghost_masks(store, yolo_res, wB, hB, log=print, ref=None):
         if jp is None:
             continue
         prompts.append(int(jp))
-        sam.update(track(store, part, jp, ski_box(yolo[jp][0], wB, hB), log))
+        plan = crop_plan(part, yolo, wB, hB, store.s, ref) if os.environ.get("SAM_CROP", "1") == "1" else None
+        if plan is not None:
+            crops.append(plan[jp][2])
+        sam.update(track(store, part, jp, ski_box(yolo[jp][0], wB, hB), log, plan))
         for j in part:
             hp[j] = yolo[jp][0][3] - yolo[jp][0][1]
     if not prompts:
@@ -238,6 +284,6 @@ def ghost_masks(store, yolo_res, wB, hB, log=print, ref=None):
     stats = {"sam_pct": round(100 * st["sam"] / n, 1), "sam_yolo_pct": round(100 * st["yolo"] / n, 1),
              "sam_s": round(time.time() - t0, 1), "sam_device": _m.get("dev"), "sam_dtype": str(_m.get("dtype")).replace("torch.", ""),
              "sam_lost": st["lost"], "yolo_off_track": st.get("off_track", 0), "sam_drift": st["drift"], "sam_small": st["small"], "sam_prompts": prompts,
-             "sam_frames": n, "sam_dbg": dbg[:120]}
+             "sam_frames": n, "sam_crops": crops, "sam_dbg": dbg[:120]}
     log(f"sam: ghost from SAM {st['sam']}, YOLO {st['yolo']}, none {st['none']} of {n}")
     return out, stats

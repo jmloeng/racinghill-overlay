@@ -36,7 +36,7 @@ WORK = 960              # feature work resolution (longest side)
 MAX_SECONDS = 40        # longest overlay
 OUT_MAX_W = 1920        # output never larger than 1080p
 GHOST_ALPHA = 0.7
-SOLID_ALPHA = 0.9       # "solid" ghost (SAM 2): 90 %, soft shadow, no outline
+SOLID_ALPHA = 0.9       # "solid" ghost (SAM 2): 90 %, no shadow (owner 2026-11-27), no outline
 CYAN = (255, 230, 0)    # BGR
 BLUE_LINE = (255, 130, 0)  # BGR, the ghost (outline, label, race line) when race lines are on
 RED_LINE = (29, 0, 232)    # BGR, video 1's race line
@@ -285,14 +285,51 @@ def _disc(r):
 
 
 def solid_ghost(roi, g, m, oH):
-    """the "solid" ghost (2026-11-08 style test): cut-out at 90 %, soft dark shadow round it, no coloured outline.
+    """the "solid" ghost (2026-11-08 style test): cut-out at 90 %, no coloured outline. The soft shadow round it was
+    dropped on 2026-11-27 (owner: not needed — the coloured dot over the head says who is who).
     roi: output pixels (changed in place), g: warped ghost pixels, m: warped mask 0..255 (same size)."""
-    a = cv2.GaussianBlur(m.astype(np.float32) / 255.0, (0, 0), 0.8)
-    sh = cv2.GaussianBlur(cv2.dilate(a, _disc(max(2, oH // 360))), (0, 0), max(2, oH // 300))[..., None]
-    a3 = a[..., None]
-    out = roi.astype(np.float32) * (1 - 0.35 * sh)
-    out = out * (1 - SOLID_ALPHA * a3) + g.astype(np.float32) * SOLID_ALPHA * a3
-    roi[:] = np.clip(out, 0, 255).astype(np.uint8)
+    a3 = cv2.GaussianBlur(m.astype(np.float32) / 255.0, (0, 0), 0.8)[..., None] * SOLID_ALPHA
+    roi[:] = np.clip(roi.astype(np.float32) * (1 - a3) + g.astype(np.float32) * a3, 0, 255).astype(np.uint8)
+
+
+def head_top(mask, x0, y0):
+    """top of a person mask: (x, y) in the mask's frame (x0, y0 = where the mask sits). x = middle of the top 15 %
+    (the head, not a raised pole tip at the side)."""
+    ys, xs = np.nonzero(mask > 128)
+    if len(xs) < 20:
+        return None
+    top, h = ys.min(), ys.max() - ys.min() + 1
+    band = ys <= top + max(2, 0.15 * h)
+    return float(np.median(xs[band])) + x0, float(top) + y0
+
+
+class HeadDot:
+    """small coloured dot over a racer's head (owner 2026-11-27: same red / blue as the names), glides instead of
+    jumping, stays 0.3 s after the racer is lost, then goes."""
+
+    def __init__(self, color, oW, oH):
+        self.color, self.r = color, max(5, round(min(oW, oH) / 110))
+        self.p, self.miss = None, 99
+
+    def update(self, p, fps):
+        if p is None:
+            self.miss += 1
+            if self.miss > 0.3 * fps:
+                self.p = None
+            return
+        if self.p is None or self.miss > 0.3 * fps or np.hypot(p[0] - self.p[0], p[1] - self.p[1]) > 12 * self.r:
+            self.p = p
+        else:
+            self.p = (0.55 * self.p[0] + 0.45 * p[0], 0.55 * self.p[1] + 0.45 * p[1])
+        self.miss = 0
+
+    def draw(self, frame):
+        if self.p is None:
+            return
+        r = self.r
+        c = (int(round(self.p[0] * 16)), int(round((self.p[1] - 1.9 * r) * 16)))   # 4 fractional bits: smooth glide
+        cv2.circle(frame, c, (r + max(1, r // 4)) * 16, (25, 25, 25), -1, cv2.LINE_AA, 4)
+        cv2.circle(frame, c, r * 16, self.color, -1, cv2.LINE_AA, 4)
 
 
 # ───────────────────────── same spot? ─────────────────────────
@@ -393,7 +430,9 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
     ui = oH / 1080.0 if oW >= oH else oW / 1080.0
 
     ghost_col = BLUE_LINE if lines else CYAN       # with race lines the ghost and its line are blue, video 1 red
-    lab_a = label_image((name_a or "Video 1").upper(), int(44 * ui), (232, 0, 29) if lines else (255, 255, 255))
+    col_a = RED_LINE if lines else (255, 255, 255)   # BGR, same as video 1's name
+    lab_a = label_image((name_a or "Video 1").upper(), int(44 * ui), tuple(int(c) for c in col_a[::-1]))
+    dot_a, dot_b = HeadDot(col_a, oW, oH), HeadDot(ghost_col, oW, oH)
     lab_b = label_image(f"{(name_b or 'Video 2').upper()} (ghost)", int(44 * ui), tuple(int(c) for c in ghost_col[::-1]))
     th_line = max(3, round(oW / 380))
     lab_y2 = int(40 * ui) + lab_a[0].shape[0] + int(12 * ui)
@@ -472,6 +511,36 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
         m = cv2.GaussianBlur(m, (0, 0), max(1.5, r_ / 2))
         return m, x0, y0, bx, float(cf)
 
+    a_prev = [None, 99]           # racer A's last centre (full px), frames since
+
+    def find_a(fa, k, ta):
+        """racer A's head (full A px) for the dot: YOLO round the race-line box / AI ZOOM track / last seen"""
+        exp, lim = None, 0
+        if an_a is not None and an_a["boxes"][k] is not None:
+            bx = an_a["boxes"][k]
+            exp, lim = ((bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2), 0.6 * (bx[3] - bx[1]) + 30
+        elif a_prev[0] is not None and a_prev[1] <= 3:
+            exp, lim = a_prev[0], 120
+        else:
+            tp = track_pos(track_a, ta)
+            if tp is not None:
+                exp, lim = (tp[0] * wA, tp[1] * hA), 260
+        if exp is None:
+            return None
+        crop, x0, y0 = crop_at(fa, exp[0], exp[1])
+        best = None
+        for box, conf, m in seg.persons(crop):
+            bx = box + np.array([x0, y0, x0, y0], np.float32)
+            d = float(np.hypot((bx[0] + bx[2]) / 2 - exp[0], (bx[1] + bx[3]) / 2 - exp[1]))
+            if d < lim and (best is None or d - 40 * conf < best[0]):
+                best = (d - 40 * conf, m, bx)
+        if best is None:
+            a_prev[1] += 1
+            return None
+        _, m, bx = best
+        a_prev[0], a_prev[1] = ((bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2), 0
+        return head_top(m, x0, y0)
+
     # ── SAM 2 ghost: YOLO over every B frame first (also the fallback), then SAM 2 follows the racer ──
     sam_res, sam_stats = None, {}
     solid = ghost_sam.enabled()
@@ -534,6 +603,7 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
 
             # ── parallel per-frame work ──
             ga = pool.submit(prep_gray, fa, sA)
+            ha = pool.submit(find_a, fa, k, ta)
             gb = pool.submit(prep_gray, fb, sB) if (fb is not None and newb) else None
             if sam_res is not None:
                 sg = None
@@ -627,6 +697,7 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
                 lineA.draw(frame, RED_LINE, th_line, scale_mat(so))
                 gap = delta.step(k, scale_mat(so),
                                  (to_out_from_Awork @ H @ from_Bfull_to_Bwork) if H is not None else None, oH)
+            ghost_head = None
             if H is not None and seg_res is not None:
                 m, x0, y0, bx = seg_res[:4]
                 Hf = to_out_from_Awork @ H @ from_Bfull_to_Bwork            # B full px → output px
@@ -639,7 +710,7 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
                     dx0, dy0 = np.floor(d.min(0)).astype(int)
                     dx1, dy1 = np.ceil(d.max(0)).astype(int)
                     cx, cy = d.mean(0)
-                    pad = max(6, oH // 90) if solid else 2           # room for the solid ghost's shadow
+                    pad = 2
                     ex0, ey0, ex1, ey1 = max(0, dx0 - pad), max(0, dy0 - pad), min(oW, dx1 + pad), min(oH, dy1 + pad)
                     if ex1 - ex0 > 2 and ey1 - ey0 > 2 and (dx1 - dx0) < 3 * oW:
                         # warp only the racer's region: B crop → output ROI
@@ -654,10 +725,13 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
                             solid_ghost(roi, wB_, wM, oH)
                             st["ghost"] += 1
                             cnts = None
+                            ghost_head = head_top(wM, ex0, ey0)
                         else:
                             a = wM.astype(np.float32)[..., None] / 255.0 * GHOST_ALPHA
                             roi[:] = (roi * (1 - a) + wB_ * a).astype(np.uint8)
                             cnts, _ = cv2.findContours((wM > 100).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                        if not solid:
+                            ghost_head = head_top(wM, ex0, ey0)
                         if cnts:
                             ov = roi.copy()
                             cv2.drawContours(ov, cnts, -1, ghost_col, max(2, int(2 * ui)), cv2.LINE_AA)
@@ -665,6 +739,11 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
                             st["ghost"] += 1
                     elif not (0 <= cx < oW and 0 <= cy < oH) and abs(cx) < 4 * oW and abs(cy) < 4 * oH:
                         edge_arrow(frame, cx, cy, ui)
+            pa = ha.result()
+            dot_a.update(None if pa is None else (pa[0] * so, pa[1] * so), fps)
+            dot_b.update(ghost_head, fps)
+            dot_b.draw(frame)
+            dot_a.draw(frame)
             paste(frame, lab_a, int(40 * ui), int(40 * ui))
             paste(frame, lab_b, int(40 * ui), lab_y2)
             if gap is not None:
