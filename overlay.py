@@ -440,6 +440,7 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
             fb_ = ex.submit(analyse, b_path, start_b, step / fps_in, total, seg, track_b, prog(1), log)
             an_a, an_b = fa_.result(), fb_.result()
         lineA, lineB = line_for(an_a), line_for(an_b)
+        lineA.plain = lineB.plain = True
         delta = Delta(an_a, an_b, fps)
         log(f"race lines: racer found A {an_a['found']}/{total}, B {an_b['found']}/{total}, tail A {lineA.tail} B {lineB.tail}, analysis {time.time() - T0:.0f}s")
         if progress:

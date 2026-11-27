@@ -324,6 +324,7 @@ class Line:
     def __init__(self, a, tail=None):
         self.fps, self.W, self.Hs, self.feet, self.sure = a["fps"], a["size"][0], a["Hs"], a["feet"], a["sure"]
         self.tail = tail
+        self.plain = False        # OVERLAY: one solid colour, no glow, no white edge (owner 2026-11-27: "Raceline må være solid uten skygge")
         self.speed = moving(a["Hs"], a["feet"], a["boxes"], a["fps"])
         self.segs = []            # list of lists of [x, y, frame]
         self.last_i = -999
@@ -412,8 +413,8 @@ class Line:
                     ps += self.project(part, M, frame.shape)
             if ps:
                 pieces.append((ps, alpha))
-        edge = 4
-        if pieces and GLOW > 0:
+        edge = 0 if self.plain else 4
+        if pieces and GLOW > 0 and not self.plain:
             th, edge = max(2, round(0.7 * th)), 2     # with the glow a thinner line with a thin white edge looks cleaner
             # glow: the line's colour blended into the picture round it (additive light would vanish on white snow)
             s = 4
@@ -427,7 +428,8 @@ class Line:
         for ps, alpha in pieces:
             layer = frame.copy() if alpha < 1 else frame
             for p in ps:
-                cv2.polylines(layer, [p], False, WHITE, th + edge, cv2.LINE_AA, shift=2)
+                if edge:
+                    cv2.polylines(layer, [p], False, WHITE, th + edge, cv2.LINE_AA, shift=2)
                 cv2.polylines(layer, [p], False, color, th, cv2.LINE_AA, shift=2)
             if alpha < 1:
                 cv2.addWeighted(layer, alpha, frame, 1 - alpha, 0, dst=frame)
@@ -435,7 +437,8 @@ class Line:
         if self.foot is not None:
             x, y = apply(M, self.foot)
             if np.isfinite(x) and np.isfinite(y) and abs(x) < lim and abs(y) < lim:
-                cv2.circle(frame, (int(x), int(y)), th + 3, WHITE, -1, cv2.LINE_AA)
+                if not self.plain:
+                    cv2.circle(frame, (int(x), int(y)), th + 3, WHITE, -1, cv2.LINE_AA)
                 cv2.circle(frame, (int(x), int(y)), th + 1, color, -1, cv2.LINE_AA)
         self.drawn += any_drawn
         return any_drawn

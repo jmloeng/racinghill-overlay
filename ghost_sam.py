@@ -137,9 +137,11 @@ def crop_plan(part, yolo, wB, hB, s, ref=None):
     return plan
 
 
-def track(store, order_all, jp, box_full, log=print, plan=None):
+def track(store, order_all, jp, box_full, log=print, plan=None, foot=None):
     """SAM 2 from frame jp (prompt = box, full px) forwards and backwards over `order_all` (frame numbers).
     plan: {j: (x0, y0, side)} crop per frame in store px (crop_plan) or None = whole frame.
+    foot: (x, y) full px, a "this is the racer too" point between the boots — keeps the skis in the mask more often
+    (one-frame test 2026-11-27: the box alone often stopped at the boots).
     Returns {j: (mask uint8 crop, x0, y0) in store pixels} (missing = SAM saw nothing)."""
     m = _load(log)
     torch, model, proc, dev, dtype = m["torch"], m["model"], m["proc"], m["dev"], m["dtype"]
@@ -158,8 +160,11 @@ def track(store, order_all, jp, box_full, log=print, plan=None):
             inp = proc(images=rgb, device=dev, return_tensors="pt")
             if k == 0:
                 box = [box_full[0] * s - cx0, box_full[1] * s - cy0, box_full[2] * s - cx0, box_full[3] * s - cy0]
+                kw = {}
+                if foot is not None:
+                    kw = dict(input_points=[[[[foot[0] * s - cx0, foot[1] * s - cy0]]]], input_labels=[[[1]]])
                 proc.add_inputs_to_inference_session(inference_session=sess, frame_idx=0, obj_ids=1,
-                                                     input_boxes=[[box]], original_size=inp.original_sizes[0])
+                                                     input_boxes=[[box]], original_size=inp.original_sizes[0], **kw)
             with torch.inference_mode():
                 o = model(inference_session=sess, frame=inp.pixel_values[0].to(dtype))
             mk = proc.post_process_masks([o.pred_masks.float()], original_sizes=inp.original_sizes, binarize=False)[0][0, 0]
@@ -220,7 +225,9 @@ def ghost_masks(store, yolo_res, wB, hB, log=print, ref=None):
     dbg = []          # drift rejections: [frame, iou, SAM box, YOLO box] (checked by hand while tuning)
     # A fresh prompt every CHUNK frames (~2 s): one prompt for a whole 20 s clip lost the racer in 418 of 500 frames
     # (beta 2026-11-27, slalom from far away) — SAM 2 drops a small racer that turns away or is hidden by spray.
-    chunk = int(os.environ.get("SAM_CHUNK") or 50)
+    # 2026-11-27 owner: "Skiene er også synlig bare av og til" — SAM keeps the skis right after a prompt and drops them
+    # a second later in spray / blur, so a fresh prompt every 0.8 s (costs ~10 % more SAM time).
+    chunk = int(os.environ.get("SAM_CHUNK") or 20)
     t0 = time.time()
     sam, prompts, hp, crops = {}, [], {}, []
     for c0 in range(0, len(order), chunk):
@@ -233,7 +240,9 @@ def ghost_masks(store, yolo_res, wB, hB, log=print, ref=None):
         plan = crop_plan(part, yolo, wB, hB, store.s, ref) if os.environ.get("SAM_CROP", "1") == "1" else None
         if plan is not None:
             crops.append(plan[jp][2])
-        sam.update(track(store, part, jp, ski_box(yolo[jp][0], wB, hB), log, plan))
+        b = yolo[jp][0]
+        foot = (float(b[0] + b[2]) / 2, float(b[3] - 0.04 * (b[3] - b[1]))) if os.environ.get("SAM_FOOT", "1") == "1" else None
+        sam.update(track(store, part, jp, ski_box(b, wB, hB), log, plan, foot))
         for j in part:
             hp[j] = yolo[jp][0][3] - yolo[jp][0][1]
     if not prompts:
