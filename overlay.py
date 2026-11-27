@@ -107,22 +107,62 @@ def sift_feats(gray, mask):
     return s.detectAndCompute(gray, mask)
 
 
-def match_h(fb, fa, ratio=0.78, thr=3.0):
-    """homography mapping B points -> A points (work res). returns H, inliers"""
+def good_pairs(fb, fa, ratio=0.78):
+    """ratio-test matches between two feature sets: (B points, A points) or None"""
     kb, db = fb
     ka, da = fa
     if db is None or da is None or len(kb) < 10 or len(ka) < 10:
-        return None, 0
+        return None
     knn = cv2.BFMatcher(cv2.NORM_L2).knnMatch(db, da, k=2)
     good = [m for m, n in (p for p in knn if len(p) == 2) if m.distance < ratio * n.distance]
-    if len(good) < 12:
+    if len(good) < 8:
+        return None
+    return np.float32([kb[m.queryIdx].pt for m in good]), np.float32([ka[m.trainIdx].pt for m in good])
+
+
+def match_h(fb, fa, ratio=0.78, thr=3.0, pairs=None):
+    """homography mapping B points -> A points (work res). returns H, inliers"""
+    pairs = pairs or good_pairs(fb, fa, ratio)
+    if pairs is None or len(pairs[0]) < 12:
         return None, 0
-    pb = np.float32([kb[m.queryIdx].pt for m in good])
-    pa = np.float32([ka[m.trainIdx].pt for m in good])
+    pb, pa = pairs
     H, inl = cv2.findHomography(pb, pa, cv2.USAC_MAGSAC, thr, maxIters=5000, confidence=0.999)
     if H is None:
         return None, 0
     return H, int(inl.sum())
+
+
+SIM_MIN = 12          # inliers for the simple model (a chance fit of 12 matches to 4 numbers is practically impossible)
+
+
+def match_sim(pairs, thr=4.0):
+    """Fallback when too little matches for a homography (flat light, tight zoom, only gates and a lift tower in
+    view): shift + zoom + small roll only (4 numbers instead of 8), so far fewer matches are enough.
+    returns H (3x3), inliers"""
+    if pairs is None or len(pairs[0]) < SIM_MIN:
+        return None, 0
+    M, inl = cv2.estimateAffinePartial2D(pairs[0], pairs[1], method=cv2.RANSAC, ransacReprojThreshold=thr,
+                                         maxIters=5000, confidence=0.999)
+    if M is None:
+        return None, 0
+    zoom = float(np.hypot(M[0, 0], M[1, 0]))
+    roll = abs(float(np.degrees(np.arctan2(M[1, 0], M[0, 0]))))
+    if not (0.35 < zoom < 2.9) or roll > 10:
+        return None, 0
+    return np.vstack([M, [0, 0, 1]]).astype(np.float64), int(inl.sum())
+
+
+def match_any(fb, fa, wb, hb, wa, ha, need_h=30):
+    """Best way to lay B over A: homography when enough matches, else the simple model.
+    returns H, inliers, kind ("h" / "sim" / None)"""
+    pairs = good_pairs(fb, fa)
+    H, n = match_h(fb, fa, pairs=pairs)
+    if H is not None and n >= need_h and h_sane(H, wb, hb, wa, ha):
+        return H, n, "h"
+    H, n = match_sim(pairs)
+    if H is not None and n >= SIM_MIN and h_sane(H, wb, hb, wa, ha):
+        return H, n, "sim"
+    return None, 0, None
 
 
 def corners(w, h):
@@ -397,30 +437,66 @@ SAME_SPOT_ERROR = ("These two runs can't be lined up: too little of the backgrou
                    "tight on the racer. Wider shots with terrain, lifts or trees in view work best.")
 
 
-def check_same_spot(a_path, b_path, start_a, start_b, seconds, log=print):
-    """Quick check before the real work: do 6 frame pairs spread over the overlay match (SIFT, same as the render)?
-    Runs filmed from different spots (e.g. Cam Pos 1 vs Cam Pos 2) match almost nowhere. Raises OverlayError."""
+NO_RACER_ERROR = ("The two videos line up, but the racer in video 2 was hardly found: too small in the picture or "
+                  "hidden most of the time. Runs where the racer is bigger in the picture work best.")
+
+
+def spans_of(flags, dt, min_len=0.4, join=0.4):
+    """[True/False per sample] -> [[from_s, to_s], ...]: short holes closed, short blips dropped"""
+    out, start = [], None
+    for i, f in enumerate(list(flags) + [False]):
+        if f and start is None:
+            start = i
+        elif not f and start is not None:
+            a, b = start * dt, i * dt
+            if out and a - out[-1][1] <= join:
+                out[-1][1] = b
+            else:
+                out.append([a, b])
+            start = None
+    return [[round(a, 1), round(b, 1)] for a, b in out if b - a >= min_len]
+
+
+def lineup_scan(a_path, b_path, start_a, start_b, seconds, every=0.5, most=40):
+    """Do the two videos line up? One frame pair every half second over the whole overlay (same matching as the
+    render). returns (dt, [kind or None per sample])"""
     RA, RB = Reader(a_path), Reader(b_path)
     span = seconds
     if RA.duration:
         span = min(span, RA.duration - start_a)
     if RB.duration:
         span = min(span, RB.duration - start_b)
-    good = n = 0
-    for x in np.linspace(0, max(0.0, span - 0.5), 6):
+    span = max(0.0, span - 0.3)
+    dt = max(every, span / most)
+    kinds = []
+    for x in np.arange(0, span + 1e-6, dt):
         fa, _, _ = RA.at(start_a + x)
         fb, _, _ = RB.at(start_b + x)
         if fa is None or fb is None:
-            continue
-        n += 1
+            break
         ga, gb = prep_gray(fa, WORK / max(fa.shape[:2])), prep_gray(fb, WORK / max(fb.shape[:2]))
-        H, inl = match_h(sift_feats(gb, skier_mask(gb.shape)), sift_feats(ga, skier_mask(ga.shape)))
-        if H is not None and inl >= 25 and h_sane(H, gb.shape[1], gb.shape[0], ga.shape[1], ga.shape[0]):
-            good += 1
-    log(f"same spot check: {good}/{n} frame pairs match")
-    if n >= 3 and good < 2:
+        _, _, kind = match_any(sift_feats(gb, skier_mask(gb.shape)), sift_feats(ga, skier_mask(ga.shape)),
+                               gb.shape[1], gb.shape[0], ga.shape[1], ga.shape[0], need_h=25)
+        kinds.append(kind)
+    return dt, kinds
+
+
+SPOT_MIN_S = 1.5        # seconds of the overlay that must line up in the quick check
+
+
+def check_same_spot(a_path, b_path, start_a, start_b, seconds, log=print):
+    """Quick check before the real work: which parts of the overlay line up? Runs filmed from different spots
+    (e.g. Cam Pos 1 vs Cam Pos 2) match almost nowhere. Until 2026-11 this took 6 samples and wanted 2 of them,
+    which threw out pairs that line up for a third of the run (Aurdal SL 27.11: gates + a lift tower on snow, two
+    zoom levels). Raises OverlayError; returns (good, samples, [[from_s, to_s], ...],
+    seconds looked at)."""
+    dt, kinds = lineup_scan(a_path, b_path, start_a, start_b, seconds)
+    n, good = len(kinds), sum(1 for k in kinds if k)
+    spans = spans_of([bool(k) for k in kinds], dt, min_len=0)
+    log(f"same spot check: {good}/{n} frame pairs match ({sum(1 for k in kinds if k == 'sim')} simple), lines up {spans}")
+    if n >= 3 and good * dt < SPOT_MIN_S:
         raise OverlayError(SAME_SPOT_ERROR)
-    return good, n
+    return good, n, spans, n * dt
 
 
 # ───────────────────────── the renderer ─────────────────────────
@@ -447,7 +523,16 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
         raise OverlayError("The moment you picked in video 2 is outside that video.")
     total = int(min(max_seconds, (RA.duration - start_a) if RA.duration else max_seconds) * fps)
     total = max(1, total)
-    check_same_spot(a_path, b_path, start_a, start_b, total / fps, log=log)
+    _, _, scan_spans, scan_s = check_same_spot(a_path, b_path, start_a, start_b, total / fps, log=log)
+    # only the part that lines up: nothing after the last stretch that matches (+2 s) is worth rendering - the ghost
+    # would be gone for the rest. The start is kept (the clock starts where the user put it).
+    solid_spans = [sp for sp in scan_spans if sp[1] - sp[0] >= 1.0] or scan_spans
+    cut_s = None
+    # (scan_s: the check stops where video 2 ends - that is not a cut, the render stops there by itself)
+    if solid_spans and solid_spans[-1][1] + 2.0 < scan_s - 2.0 and (solid_spans[-1][1] + 2.0) * fps < total:
+        cut_s = round(total / fps - (solid_spans[-1][1] + 2.0), 1)
+        total = int((solid_spans[-1][1] + 2.0) * fps)
+        log(f"lines up until {solid_spans[-1][1]} s: overlay cut to {total / fps:.1f} s")
     p_render = (lambda p: progress(p)) if progress else None
     lineA = lineB = an_a = an_b = None
     if lines:
@@ -519,7 +604,9 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
     threading.Thread(target=reader, daemon=True).start()
 
     pool = ThreadPoolExecutor(max_workers=5)
-    st = {"direct": 0, "predicted": 0, "lost": 0, "no_b": 0, "ghost": 0, "frames": 0}
+    st = {"direct": 0, "predicted": 0, "lost": 0, "no_b": 0, "ghost": 0, "frames": 0, "sim": 0}
+    lined = []                    # per output frame: is the ghost's video laid over video 1?
+    cand_prev = None              # last frame's direct match (a first lock on few matches wants two that agree)
     prevA = prevB = None          # (gray, mask)
     H = None                      # B work → A work
     since_direct = 999
@@ -716,15 +803,23 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
                 if H is not None and MA is not None and MB is not None and prevA is not None:
                     pred = MA @ H @ np.linalg.inv(MB)
                     pred /= pred[2, 2]
-                Hd, n = match_h(featsB, fA.result()) if featsB is not None else (None, 0)
-                ok = Hd is not None and n >= 30 and h_sane(Hd, wbW, hbW, waW, haW)
+                Hd, n, kind = (match_any(featsB, fA.result(), wbW, hbW, waW, haW) if featsB is not None
+                               else (None, 0, None))
+                ok = kind is not None
                 if ok and pred is not None:
-                    if corners_dev(pred, Hd, wbW, hbW) > 60 and since_direct < 25:
+                    # a match far from where the camera motion says it should be: wrong unless we've drifted long
+                    if corners_dev(pred, Hd, wbW, hbW) > 60 and since_direct < (25 if kind == "h" else 2 * fps):
                         ok = False
+                elif ok and kind == "sim" and n < 20:
+                    # first lock on few matches (gates look alike): the frame before must say the same
+                    if cand_prev is None or corners_dev(cand_prev, Hd, wbW, hbW) > 80:
+                        ok = False
+                cand_prev = Hd if kind is not None else None
                 if ok:
-                    H = Hd if pred is None else blend_h(pred, Hd, ALPHA_FUSE, wbW, hbW)
+                    H = Hd if pred is None else blend_h(pred, Hd, ALPHA_FUSE if kind == "h" else 0.2, wbW, hbW)
                     since_direct = 0
                     status = "direct"
+                    st["sim"] += kind == "sim"
                 elif pred is not None and since_direct < (4 if an_a is not None else 2) * fps:
                     H = pred
                     since_direct += 1
@@ -734,6 +829,7 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
                     since_direct += 1
                     status = "lost"
                 st[status] += 1
+            lined.append(H is not None)
             prevA = (ga, maskA)
             if gb is not None:
                 prevB = (gbv, maskB)
@@ -839,10 +935,6 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
             if p_render and time.time() - last_progress > 2:
                 last_progress = time.time()
                 p_render(k / total)
-            # early stop: 3 s in and the two videos hardly ever line up (backup for check_same_spot)
-            with_b_now = st["frames"] - st["no_b"]
-            if with_b_now == int(3 * fps) and st["direct"] < 0.1 * with_b_now:
-                raise OverlayError(SAME_SPOT_ERROR)
             if k % 100 == 0:
                 log(f"frame {k}/{total} {status} {time.time() - T0:.1f}s")
     finally:
@@ -861,7 +953,12 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
         "aligned_pct": round(100 * st["direct"] / with_b, 1), "bridged": st["predicted"], "lost": st["lost"],
         "ghost_pct": round(100 * st["ghost"] / with_b, 1), "render_s": round(time.time() - T0, 1),
         "size": [oW, oH], "cpus": ncpu,
+        # which seconds of the overlay the ghost is laid over video 1 (the app tells the user when it isn't all)
+        "lineup": spans_of(lined, 1 / fps), "lineup_s": round(sum(lined) / fps, 1), "simple": st["sim"],
+        "both_s": round(with_b / fps, 1),          # seconds where video 2 had a picture at all
     }
+    if cut_s:
+        stats["cut_s"] = cut_s
     if solid:
         stats.update(ghost="solid", **sam_stats)
     if lineA is not None:
@@ -869,8 +966,12 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
                      tail=[lineA.tail, lineB.tail], gap_s=st.get("gap"), ghost_still=st.get("ghost_still", 0))
     if st["frames"] < fps:
         raise OverlayError("The overlay would be shorter than one second.")
-    if st["direct"] < 0.2 * with_b:
+    if sum(lined) < SPOT_MIN_S * fps:
         raise OverlayError(SAME_SPOT_ERROR)
+    # lines up, but hardly any ghost to show (racer tiny and far away, hidden, or taken for someone standing): say
+    # so instead of handing over video 1 with nothing on it. Finished production overlays have had >= 40 % ghost.
+    if st["ghost"] < 0.25 * sum(lined) and st["ghost"] < 3 * fps:
+        raise OverlayError(NO_RACER_ERROR)
     return stats
 
 
