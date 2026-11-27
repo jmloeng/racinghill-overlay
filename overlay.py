@@ -336,7 +336,7 @@ class StillCheck:
 
 class HeadDot:
     """small coloured dot over a racer's head (owner 2026-11-27: same red / blue as the names), glides instead of
-    jumping, stays 0.3 s after the racer is lost, then goes."""
+    jumping, goes as soon as the racer is lost (a dot held 0.3 s hung in the air while the camera panned, beta 2026-11-27)."""
 
     def __init__(self, color, oW, oH):
         self.color, self.r = color, max(5, round(min(oW, oH) / 110))
@@ -345,10 +345,10 @@ class HeadDot:
     def update(self, p, fps):
         if p is None:
             self.miss += 1
-            if self.miss > 0.3 * fps:
+            if self.miss > 1:
                 self.p = None
             return
-        if self.p is None or self.miss > 0.3 * fps or np.hypot(p[0] - self.p[0], p[1] - self.p[1]) > 12 * self.r:
+        if self.p is None or self.miss > 1 or np.hypot(p[0] - self.p[0], p[1] - self.p[1]) > 12 * self.r:
             self.p = p
         else:
             self.p = (0.55 * self.p[0] + 0.45 * p[0], 0.55 * self.p[1] + 0.45 * p[1])
