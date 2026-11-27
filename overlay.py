@@ -303,6 +303,15 @@ def head_top(mask, x0, y0):
     return float(np.median(xs[band])) + x0, float(top) + y0
 
 
+def standing(speed, k, fps):
+    """race-line analysis says the person it follows stands still at frame k (moved < 0.5 body heights/s over the
+    last 0.5 s): a coach or a bystander, not a racer. Unknown → False."""
+    if speed is None or k >= len(speed):
+        return False
+    win = [v for v in speed[max(0, k - int(0.5 * fps)):k + 1] if v is not None]
+    return len(win) >= 3 and max(win) < 0.5
+
+
 class HeadDot:
     """small coloured dot over a racer's head (owner 2026-11-27: same red / blue as the names), glides instead of
     jumping, stays 0.3 s after the racer is lost, then goes."""
@@ -327,7 +336,7 @@ class HeadDot:
         if self.p is None:
             return
         r = self.r
-        c = (int(round(self.p[0] * 16)), int(round((self.p[1] - 1.9 * r) * 16)))   # 4 fractional bits: smooth glide
+        c = (int(round(self.p[0] * 16)), int(round((self.p[1] - 1.6 * r) * 16)))   # 4 fractional bits: smooth glide
         cv2.circle(frame, c, (r + max(1, r // 4)) * 16, (25, 25, 25), -1, cv2.LINE_AA, 4)
         cv2.circle(frame, c, r * 16, self.color, -1, cv2.LINE_AA, 4)
 
@@ -516,6 +525,11 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
     def find_a(fa, k, ta):
         """racer A's head (full A px) for the dot: YOLO round the race-line box / AI ZOOM track / last seen"""
         exp, lim = None, 0
+        if lineA is not None and standing(lineA.speed, k, fps):
+            # the race-line analysis followed someone standing still (racer hidden behind a knoll, beta 2026-11-27
+            # Christian vs Karl Johan 11–13 s: both dots sat on a coach) — no dot rather than the wrong person
+            a_prev[1] += 1
+            return None
         if an_a is not None and an_a["boxes"][k] is not None:
             bx = an_a["boxes"][k]
             exp, lim = ((bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2), 0.6 * (bx[3] - bx[1]) + 30
@@ -698,6 +712,9 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
                 gap = delta.step(k, scale_mat(so),
                                  (to_out_from_Awork @ H @ from_Bfull_to_Bwork) if H is not None else None, oH)
             ghost_head = None
+            if seg_res is not None and lineB is not None and an_b["boxes"][k] is not None and standing(lineB.speed, k, fps)                     and ghost_sam.iou(seg_res[3], an_b["boxes"][k]) > 0.2:
+                seg_res = None            # the ghost would be someone standing still (a coach), not the racer
+                st["ghost_still"] = st.get("ghost_still", 0) + 1
             if H is not None and seg_res is not None:
                 m, x0, y0, bx = seg_res[:4]
                 Hf = to_out_from_Awork @ H @ from_Bfull_to_Bwork            # B full px → output px
@@ -794,7 +811,7 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
         stats.update(ghost="solid", **sam_stats)
     if lineA is not None:
         stats.update(lines=True, line_a_pct=round(100 * lineA.drawn / n, 1), line_b_pct=round(100 * lineB.drawn / n, 1),
-                     tail=[lineA.tail, lineB.tail], gap_s=st.get("gap"))
+                     tail=[lineA.tail, lineB.tail], gap_s=st.get("gap"), ghost_still=st.get("ghost_still", 0))
     if st["frames"] < fps:
         raise OverlayError("The overlay would be shorter than one second.")
     if st["direct"] < 0.2 * with_b:
