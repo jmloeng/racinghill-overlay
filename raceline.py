@@ -145,7 +145,7 @@ def analyse(path, t0, step_s, total, seg, track=None, progress=None, log=print, 
     W = Hh = None
     s = S = Si = None
     cam = None
-    Hs, feet, boxes, sure_l = [], [], [], []
+    Hs, feet, boxes, sure_l, mvs = [], [], [], [], []
     hist = []                     # [(k, [(foot, h), ...])] every person seen, moved with the camera
     back = max(1, int(0.4 * fps))
     last, last_i, last_h, vel = None, -999, None, (0.0, 0.0)
@@ -160,6 +160,7 @@ def analyse(path, t0, step_s, total, seg, track=None, progress=None, log=print, 
             feets = feet[-1] if (frame is not None and feet) else None
             feet.append(feets)
             boxes.append(boxes[-1] if (frame is not None and boxes) else None)
+            mvs.append(mvs[-1] if (frame is not None and mvs) else None)
             hist.append((i, []))
             continue
         if W is None:
@@ -205,7 +206,7 @@ def analyse(path, t0, step_s, total, seg, track=None, progress=None, log=print, 
                 mv = min(np.hypot(ft[0] - f[0], ft[1] - f[1]) for f, hh in old[0][1]) / max(h, 10)
             cands.append((d, ft, h, mv))
         hist.append((i, [(ft, h) for _, ft, h, _ in cands]))
-        best, bscore = None, 1e9
+        best, bscore, best_mv = None, 1e9, None
         lost = []                 # pull: candidates refused only for being far from the one followed
         last_tp = np.hypot(last[0] / W - tp[0], last[1] / Hh - tp[1]) if (pull and tp is not None and last is not None) else 9.0
         for d, ft, h, mv in cands:
@@ -236,11 +237,12 @@ def analyse(path, t0, step_s, total, seg, track=None, progress=None, log=print, 
                 if mv is None:
                     score += 1
             if score < bscore:
-                best, bscore = (d, ft, h), score
+                best, bscore, best_mv = (d, ft, h), score, mv
         if best is None and lost:
             # nobody where the one followed should be (it was a bystander who left, or the guess was off): take the
             # best moving person now instead of waiting 0.6 s (Hintertux 0225 lost the racer at the finish gate)
             best = min(lost, key=lambda x: x[0])[1]
+            best_mv = next((mv for d, ft, h, mv in cands if d is best[0]), None)
         foot = None
         if best is not None:
             d, foot, h = best
@@ -252,12 +254,15 @@ def analyse(path, t0, step_s, total, seg, track=None, progress=None, log=print, 
             last, last_i, last_h = foot, i, h
         feet.append(foot)
         boxes.append(best[0][0] if best is not None else None)
+        mvs.append(best_mv if best is not None else None)
         if progress and i % 10 == 0:
             progress(i / total)
         if i % 100 == 0:
             log(f"raceline analyse {i}/{total} {i / max(0.001, time.time() - T0):.1f} fps")
     feet = smooth_feet(Hs, feet)
-    return {"fps": fps, "size": (W or 0, Hh or 0), "Hs": Hs, "feet": feet, "boxes": boxes, "sure": sure_l,
+    # mv: how far the one followed moved over the snow in the last ~0.4 s, in body heights, measured against everyone
+    # seen then (not only the one followed then: a coach next to where the racer was is ~0) — None = unknown
+    return {"fps": fps, "size": (W or 0, Hh or 0), "Hs": Hs, "feet": feet, "boxes": boxes, "sure": sure_l, "mv": mvs,
             "found": sum(f is not None for f in feet)}
 
 

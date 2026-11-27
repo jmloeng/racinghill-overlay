@@ -312,26 +312,51 @@ def standing(speed, k, fps):
     return len(win) >= 3 and max(win) < 0.5
 
 
+def mv_still(an, k, lim=0.12):
+    """the race-line analysis' own still check at frame k: the one it follows moved < lim body heights over ~0.4 s
+    compared with everyone it saw then (raceline.analyse "mv"; standing coaches 0.00–0.05, racers mostly > 0.2)"""
+    mv = an.get("mv") if an is not None else None
+    return mv is not None and k < len(mv) and mv[k] is not None and mv[k] < lim
+
+
 class StillCheck:
-    """does the person drawn (ghost / dot) stand still on the snow? Its feet now vs 0.5 s ago, carried by the camera
-    motion of the race-line analysis (Hs). Racers move ≥ 1 body height/s; standing coaches ~0. Measures the person
-    actually drawn, not the one the race-line analysis follows (beta 2026-11-27: those differed for a moment)."""
+    """does the person drawn (ghost / dot) move over the snow? Its feet now vs up to 0.5 s ago, carried by the camera
+    motion of the race-line analysis (Hs). Racers move >= 1 body height/s; standing coaches ~0. Measures the person
+    actually drawn, not the one the race-line analysis follows (beta 2026-11-27: those differed for a moment).
+    Only measures one and the same person (2026-11-27, Christian vs Karl Johan 7-10 s): when the box jumps to someone
+    else (more than a body height in one frame, or a much bigger / smaller box) the measuring starts again, so a
+    coach is not called "moving" just because the racer was there 0.5 s ago. verdict(): "move", "still", "new"
+    (person picked < 0.2 s ago, not measured yet) or "na" (no camera motion, e.g. without race lines)."""
 
-    def __init__(self, Hs, fps):
-        self.Hs, self.fps, self.feet = Hs, fps, {}
+    def __init__(self, Hs, fps, size=None):
+        self.Hs, self.fps, self.seen = Hs, fps, {}     # k -> (foot, height, frame this person was first seen)
+        self.size = size                               # (w, h) of the frames: a box cut by the edge has no real feet
 
-    def still(self, k, box):
+    def verdict(self, k, box):
         from raceline import apply, chain
         if self.Hs is None or box is None:
-            return False
+            return "na"
         foot, h = ((box[0] + box[2]) / 2, box[3]), max(10.0, box[3] - box[1])
-        self.feet[k] = foot
-        back = max(1, int(0.5 * self.fps))
-        j = next((j for j in range(k - back, k - back - 4, -1) if j in self.feet), None)
-        if j is None or j < 0:
-            return False
-        p = apply(chain(self.Hs, j, k), self.feet[j])
-        return np.hypot(foot[0] - p[0], foot[1] - p[1]) / h * self.fps / (k - j) < 0.5
+        start = k
+        j = next((j for j in (k - 1, k - 2, k - 3) if j in self.seen), None)
+        if j is not None:
+            pf, ph, ps = self.seen[j]
+            p = apply(chain(self.Hs, j, k), pf)
+            if np.hypot(foot[0] - p[0], foot[1] - p[1]) < h * (k - j) and 0.67 < h / ph < 1.5:
+                start = ps                                 # same person as a moment ago
+        self.seen[k] = (foot, h, start)
+        if self.size is not None and (box[0] <= 2 or box[2] >= self.size[0] - 2 or box[3] >= self.size[1] - 2):
+            return "new"                                   # cut by the edge of the picture: feet unknown
+        span = min(k - start, max(1, int(0.5 * self.fps)))
+        if span < max(1, int(0.3 * self.fps)):
+            return "new"
+        j = next((j for j in range(k - span, k) if j in self.seen and self.seen[j][2] == start), None)
+        if j is None:
+            return "new"
+        p = apply(chain(self.Hs, j, k), self.seen[j][0])
+        d = np.hypot(foot[0] - p[0], foot[1] - p[1]) / h      # body heights moved over the snow
+        # moving = >= 0.5 body heights/s AND >= 0.25 body heights in all (camera motion is a few px off in a fast pan)
+        return "move" if d * self.fps / (k - j) >= 0.5 and d >= 0.25 else "still"
 
 
 class HeadDot:
@@ -544,8 +569,8 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
         return m, x0, y0, bx, float(cf)
 
     a_prev = [None, 99]           # racer A's last centre (full px), frames since
-    still_a = StillCheck(an_a["Hs"] if an_a is not None else None, fps)
-    still_b = StillCheck(an_b["Hs"] if an_b is not None else None, fps)
+    still_a = StillCheck(an_a["Hs"] if an_a is not None else None, fps, (wA, hA))
+    still_b = StillCheck(an_b["Hs"] if an_b is not None else None, fps, (wB, hB))
 
     def find_a(fa, k, ta):
         """racer A's head (full A px) for the dot: YOLO round the race-line box / AI ZOOM track / last seen"""
@@ -573,9 +598,10 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
             return None
         _, m, bx = best
         a_prev[0], a_prev[1] = ((bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2), 0
-        if still_a.still(k, bx) or (lineA is not None and standing(lineA.speed, k, fps)):
+        if still_a.verdict(k, bx) in ("still", "new") or mv_still(an_a, k) or (lineA is not None and standing(lineA.speed, k, fps)):
             # someone standing still (racer hidden behind a knoll, beta 2026-11-27 Christian vs Karl Johan 11–13 s:
-            # both dots sat on a coach) — no dot rather than the wrong person
+            # both dots sat on a coach), or someone just picked who hasn't been seen moving yet — no dot rather
+            # than the wrong person
             return None
         return head_top(m, x0, y0)
 
@@ -736,7 +762,9 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
                 gap = delta.step(k, scale_mat(so),
                                  (to_out_from_Awork @ H @ from_Bfull_to_Bwork) if H is not None else None, oH)
             ghost_head = None
-            if seg_res is not None and fb is not None and (still_b.still(k, seg_res[3]) or (
+            vb = still_b.verdict(k, seg_res[3]) if (seg_res is not None and fb is not None) else "na"
+            on_b = seg_res is not None and an_b is not None and an_b["boxes"][k] is not None and ghost_sam.iou(seg_res[3], an_b["boxes"][k]) > 0.2
+            if seg_res is not None and fb is not None and (vb == "still" or (on_b and mv_still(an_b, k, 0.08)) or (
                     lineB is not None and an_b["boxes"][k] is not None and standing(lineB.speed, k, fps)
                     and ghost_sam.iou(seg_res[3], an_b["boxes"][k]) > 0.2)):
                 seg_res = None            # the ghost would be someone standing still (a coach), not the racer
@@ -784,7 +812,8 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
                         edge_arrow(frame, cx, cy, ui)
             pa = ha.result()
             dot_a.update(None if pa is None else (pa[0] * so, pa[1] * so), fps)
-            dot_b.update(ghost_head, fps)
+            # dot only once the ghost is seen moving
+            dot_b.update(ghost_head if (vb != "new" and not (on_b and mv_still(an_b, k))) else None, fps)
             dot_b.draw(frame)
             dot_a.draw(frame)
             paste(frame, lab_a, int(40 * ui), int(40 * ui))
