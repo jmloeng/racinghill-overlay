@@ -537,7 +537,8 @@ def run_job(j):
             stats["result"] = {k: gate_result[k] for k in ("missed", "through", "unsure", "splits", "total", "ok")}
         sb.patch(f"overlay_jobs?id=eq.{jid}", {"status": "done", "progress": 100, "result_video_id": vid,
                                                 "stats": stats, "updated_at": now()})
-        log("job done", jid, json.dumps(stats))
+        # default=: a numpy number in the stats made this LOG line fail a finished overlay (beta job a2818726, 2026-11-29)
+        log("job done", jid, json.dumps(stats, default=lambda o: o.item() if hasattr(o, "item") else str(o)))
     except OverlayError as e:
         fail(str(e))
     except Exception:  # noqa: BLE001

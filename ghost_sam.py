@@ -300,7 +300,7 @@ def ghost_masks(store, yolo_res, wB, hB, log=print, ref=None):
             if os.environ.get("SAM_SHAPE_LOG"):
                 log(f"samshape {j} {bw_ / hp[j]:.2f} {bh_ / hp[j]:.2f} {fill:.2f}")
             if bw_ * bh_ * fill > BIG_AREA * hp[j] * hp[j]:
-                big.append([int(j), round(bw_ / hp[j], 2), round(bh_ / hp[j], 2), round(fill, 2)])
+                big.append([int(j), round(float(bw_ / hp[j]), 2), round(float(bh_ / hp[j]), 2), round(float(fill), 2)])  # plain floats: numpy float32 cannot be stored as JSON (beta job a2818726 failed at the very end, 2026-11-29)
                 r = None
                 st["big"] += 1
         if r is None and y is not None and ref:
