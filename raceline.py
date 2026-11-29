@@ -40,6 +40,8 @@ RIVAL_SLOW = float(os.environ.get("RACER_RIVAL_SLOW") or 0.5)   # the one follow
 RIVAL_MIN = float(os.environ.get("RACER_RIVAL_MIN") or 0.8)     # … and another at least this much …
 RIVAL_K = float(os.environ.get("RACER_RIVAL_K") or 2.5)         # … and this many times more …
 RIVAL_S = float(os.environ.get("RACER_RIVAL_S") or 0.6)         # … for this long: the other one is the racer
+RIVAL_SLOW_S = float(os.environ.get("RACER_RIVAL_SLOW_S") or 0)     # the one followed must have been slow this long (1.0 was tried: a sliding bystander is not slow for a whole second on end, the switch to the racer came 4 s late)
+RIVAL_TRAVEL = float(os.environ.get("RACER_RIVAL_TRAVEL") or 8.0)  # … and gone less than this many body heights in all
 
 
 def apply(H, p):
@@ -161,6 +163,7 @@ def analyse(path, t0, step_s, total, seg, track=None, progress=None, log=print, 
     # While the one followed hardly moves over the snow and somebody else clearly does, for RIVAL_S seconds on end,
     # that somebody is the racer: switch. (Not with pull=True: there the coach's marked gates say where the racer is.)
     mv_s, rival_n, switches = None, 0, 0
+    travel, slow_n = 0.0, 0       # how far the one followed has gone over the snow (body heights); frames it has been slow
     T0 = time.time()
     for i in range(total):
         t = t0 + i * step_s
@@ -263,8 +266,14 @@ def analyse(path, t0, step_s, total, seg, track=None, progress=None, log=print, 
             best_mv = next((mv for d, ft, h, mv in cands if d is best[0]), None)
         if not pull and best is not None and last is not None and recent:
             mv_s = best_mv if (mv_s is None or best_mv is None) else 0.7 * mv_s + 0.3 * best_mv
+            if best_mv is not None:
+                travel += best_mv / back
+            slow_n = slow_n + 1 if (mv_s is not None and mv_s < RIVAL_SLOW) else 0
             rival = None
-            if mv_s is not None and mv_s < RIVAL_SLOW:
+            # Only away from someone who has been slow for a while AND has not already gone a long way: on the GPU
+            # worker (beta 2026-11-29) the first version switched from Magnus, 6 s into his run, to a skier crossing
+            # the picture - a racer coming at the camera moves little in the picture for a moment.
+            if mv_s is not None and mv_s < RIVAL_SLOW and slow_n >= int(RIVAL_SLOW_S * fps) and travel < RIVAL_TRAVEL:
                 for d, ft, h, mv in cands:
                     if d is best[0] or mv is None or mv < max(RIVAL_MIN, RIVAL_K * mv_s) or h < 0.35 * best[2]:
                         continue
@@ -277,6 +286,7 @@ def analyse(path, t0, step_s, total, seg, track=None, progress=None, log=print, 
                 log(f"raceline: frame {i}: the one followed hardly moves ({mv_s:.2f}), another does ({rival[3]:.2f}) - switching to that one")
                 best, best_mv = (rival[0], rival[1], rival[2]), rival[3]
                 last, mv_s, rival_n = None, None, 0        # a fresh start on the new one (no speed carried over)
+                travel, slow_n = 0.0, 0
                 switches += 1
         elif best is None:
             rival_n = 0
