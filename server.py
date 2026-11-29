@@ -161,6 +161,19 @@ def download_bunny(cdn, guid, referer, dest):
     return None
 
 
+def who(v, fallback):
+    """the name burnt into an overlay: racer + run, e.g. "Birk · run 2" (owner 2026-11-29: full info on both racers)"""
+    name = v.get("athlete") or fallback
+    run = str(v.get("run_tag") or "").strip()
+    return f"{name} · run {run}" if run else name
+
+
+def run_part(v):
+    """_R2 in the overlay's file name when the run is a number (the app reads it back: overlayGhost)"""
+    run = str(v.get("run_tag") or "").strip()
+    return f"_R{run}" if run.isdigit() else ""
+
+
 def safe_name(s, fallback):
     s = unicodedata.normalize("NFD", s or "").encode("ascii", "ignore").decode()
     s = re.sub(r"[^A-Za-z0-9]+", "_", s).strip("_")
@@ -481,8 +494,8 @@ def run_job(j):
                                     progress=lambda p: progress(8 + p * 82), log=log)
         else:
             stats = render(pa, pb, out, offset_s=float(job["offset_s"]), start_a=float(job["start_a"] or 0),
-                           track_a=track(va), track_b=track(vb), name_a=va.get("athlete") or "Video 1",
-                           name_b=vb.get("athlete") or "Video 2", max_seconds=job_seconds(job),
+                           track_a=track(va), track_b=track(vb), name_a=who(va, "Video 1"),
+                           name_b=who(vb, "Video 2"), max_seconds=job_seconds(job),
                            progress=lambda p: progress(8 + p * 82), log=log, lines=job_lines(job))
         if not gate_job:
             stats["max_seconds"] = job_seconds(job)
@@ -491,7 +504,7 @@ def run_job(j):
         vid = str(uuid.uuid4())
         fname = (f"GATES_{safe_name(va.get('athlete'), 'Video')}.mp4" if gate_job else
                  f"RACELINE_{safe_name(va.get('athlete'), 'Video')}.mp4" if single else
-                 f"OVERLAY_{safe_name(va.get('athlete'), 'Video1')}_vs_{safe_name(vb.get('athlete'), 'Video2')}.mp4")
+                 f"OVERLAY_{safe_name(va.get('athlete'), 'Video1')}{run_part(va)}_vs_{safe_name(vb.get('athlete'), 'Video2')}{run_part(vb)}.mp4")
         path = f"{va['session_id']}/{vid}_{fname}"
         progress(90, True)
         ok, us = sb.upload(path, out, lambda f: progress(90 + f * 8))

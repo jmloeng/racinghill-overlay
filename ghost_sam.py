@@ -27,6 +27,9 @@ SAM_MAX_SIDE = int(os.environ.get("SAM_MAX_SIDE") or 1920)   # frames kept for S
 CROP_K = float(os.environ.get("SAM_CROP_K") or 2.6)
 BOX_SIDE = float(os.environ.get("SAM_BOX_SIDE") or 0.8)
 CROP_MIN = int(os.environ.get("SAM_CROP_MIN") or 320)
+# A mask bigger than this (in racer heights squared) is snow, not a racer. Measured on Birk / Jacob (Hintertux GS,
+# production job 748c5277, 2026-11-29): real cut-outs are 0.1-0.5 (median 0.30), the blocks of snow 1.0-4.1, nothing between.
+BIG_AREA = float(os.environ.get("SAM_BIG_AREA") or 0.8)
 
 _m = {}
 
@@ -221,7 +224,8 @@ def ghost_masks(store, yolo_res, wB, hB, log=print, ref=None):
     order = sorted(store.frames)
     yolo = {j: (r[3], r[4]) for j, r in yolo_res.items() if r is not None}
     out = {j: (r[:4] if r is not None else None) for j, r in yolo_res.items()}
-    st = {"sam": 0, "yolo": 0, "none": 0, "lost": 0, "drift": 0, "small": 0}
+    st = {"sam": 0, "yolo": 0, "none": 0, "lost": 0, "drift": 0, "small": 0, "big": 0}
+    big = []          # masks thrown away as "not a racer": [frame, width / racer height, height / racer height, fill]
     dbg = []          # drift rejections: [frame, iou, SAM box, YOLO box] (checked by hand while tuning)
     # A fresh prompt every CHUNK frames (~2 s): one prompt for a whole 20 s clip lost the racer in 418 of 500 frames
     # (beta 2026-11-27, slalom from far away) — SAM 2 drops a small racer that turns away or is hidden by spray.
@@ -242,7 +246,19 @@ def ghost_masks(store, yolo_res, wB, hB, log=print, ref=None):
             crops.append(plan[jp][2])
         b = yolo[jp][0]
         foot = (float(b[0] + b[2]) / 2, float(b[3] - 0.04 * (b[3] - b[1]))) if os.environ.get("SAM_FOOT", "1") == "1" else None
-        sam.update(track(store, part, jp, ski_box(b, wB, hB), log, plan, foot))
+        got = track(store, part, jp, ski_box(b, wB, hB), log, plan, foot)
+        # The prompt took a block of snow instead of the racer? (5 of 25 prompts on Birk / Jacob - each one hid the
+        # ghost for 0.8 s.) The "this is the racer too" point between the boots lands on snow or shadow when the racer
+        # leans or stands wide; then SAM 2 marks the snow. Ask again with the box alone.
+        hj = (b[3] - b[1]) * store.s
+        if foot is not None and jp in got and float((got[jp][0] > 100).sum()) > BIG_AREA * hj * hj:
+            again = track(store, part, jp, ski_box(b, wB, hB), log, plan, None)
+            ok = jp in again and float((again[jp][0] > 100).sum()) <= BIG_AREA * hj * hj
+            log(f"sam: prompt at frame {jp} took snow, asked again without the foot point: {'ok' if ok else 'still snow'}")
+            st["reprompt"] = st.get("reprompt", 0) + 1
+            if ok:
+                got = again
+        sam.update(got)
         for j in part:
             hp[j] = yolo[jp][0][3] - yolo[jp][0][1]
     if not prompts:
@@ -273,6 +289,20 @@ def ghost_masks(store, yolo_res, wB, hB, log=print, ref=None):
             if y is not None and j in hp and h < 0.25 * hp[j]:
                 r = None                        # shrunk to a part of the racer
                 st["small"] += 1
+        if r is not None and j in hp:
+            # Grown into the background (Birk / Jacob, Hintertux GS, production 2026-11-29 — owner: "Jacob veldig ofte
+            # er skjult … av og til synes en firkant"): in spray or next to a gate panel and its shadow SAM 2 let go of
+            # the racer and marked a block of snow — up to the whole square crop. Pasted at 90 % that is a see-through
+            # square that hides BOTH racers. Such a mask is several times the area a racer with skis and poles can
+            # have (BIG_AREA): not used - the frame falls back to the YOLO cut-out.
+            bw_, bh_ = float(r[3][2] - r[3][0]), float(r[3][3] - r[3][1])
+            fill = float((r[0] > 100).mean())
+            if os.environ.get("SAM_SHAPE_LOG"):
+                log(f"samshape {j} {bw_ / hp[j]:.2f} {bh_ / hp[j]:.2f} {fill:.2f}")
+            if bw_ * bh_ * fill > BIG_AREA * hp[j] * hp[j]:
+                big.append([int(j), round(bw_ / hp[j], 2), round(bh_ / hp[j], 2), round(fill, 2)])
+                r = None
+                st["big"] += 1
         if r is None and y is not None and ref:
             # YOLO fallback far from the racer's track = someone else (a coach in a group the racer skis past,
             # beta 2026-11-27): no ghost is better than the wrong person
@@ -292,7 +322,7 @@ def ghost_masks(store, yolo_res, wB, hB, log=print, ref=None):
     n = max(1, len(order))
     stats = {"sam_pct": round(100 * st["sam"] / n, 1), "sam_yolo_pct": round(100 * st["yolo"] / n, 1),
              "sam_s": round(time.time() - t0, 1), "sam_device": _m.get("dev"), "sam_dtype": str(_m.get("dtype")).replace("torch.", ""),
-             "sam_lost": st["lost"], "yolo_off_track": st.get("off_track", 0), "sam_drift": st["drift"], "sam_small": st["small"], "sam_prompts": prompts,
+             "sam_lost": st["lost"], "yolo_off_track": st.get("off_track", 0), "sam_drift": st["drift"], "sam_small": st["small"], "sam_big": st["big"], "sam_reprompt": st.get("reprompt", 0), "sam_big_dbg": big[:60], "sam_prompts": prompts,
              "sam_frames": n, "sam_crops": crops, "sam_dbg": dbg[:120]}
     log(f"sam: ghost from SAM {st['sam']}, YOLO {st['yolo']}, none {st['none']} of {n}")
     return out, stats
