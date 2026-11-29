@@ -66,6 +66,20 @@ def track_pos(track, t):
     return float(np.interp(t, ts, [p[1] for p in pts])), float(np.interp(t, ts, [p[2] for p in pts]))
 
 
+def track_from(an, t0, step_s, old=None):
+    """A track like AI ZOOM's ({"pts": [[t, x, y], ...]}, x / y as 0..1) from the race-line analysis: whom it followed.
+    2026-11-29 (Herman vs Magnus): the AI ZOOM track can sit on a bystander for a whole clip; the analysis picks the
+    racer by who moves over the snow, so when it found the racer in most frames its path is used for everything
+    that asks "where is the racer" (the ghost's cut-out, hiding the racer from the line-up). Else the old track."""
+    W, H = an.get("size") or (0, 0)
+    boxes = an.get("boxes") or []
+    if not W or not H or an.get("found", 0) < 0.5 * max(1, len(boxes)):
+        return old
+    pts = [[round(t0 + k * step_s, 3), round((b[0] + b[2]) / 2 / W, 4), round((b[1] + b[3]) / 2 / H, 4)]
+           for k, b in enumerate(boxes) if b is not None and k % 3 == 0]
+    return {"pts": pts, "from": "analysis"} if len(pts) >= 5 else old
+
+
 _clahe_local = threading.local()
 
 
@@ -549,6 +563,8 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
             fa_ = ex.submit(analyse, a_path, start_a, step / fps_in, total, seg, track_a, prog(0), log)
             fb_ = ex.submit(analyse, b_path, start_b, step / fps_in, total, seg, track_b, prog(1), log)
             an_a, an_b = fa_.result(), fb_.result()
+        track_a = track_from(an_a, start_a, step / fps_in, track_a)
+        track_b = track_from(an_b, start_b, step / fps_in, track_b)
         lineA, lineB = line_for(an_a), line_for(an_b)
         lineA.plain = lineB.plain = True
         delta = Delta(an_a, an_b, fps)
@@ -625,7 +641,15 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
         """racer mask in B: (mask crop, x0, y0, box_full) or None"""
         tp = track_pos(track_b, tb)
         exp = None
-        if seg_prev is not None and seg_age <= 3:
+        analysed = isinstance(track_b, dict) and track_b.get("from") == "analysis"
+        if analysed:
+            # the race-line analysis says where the racer is in every frame: take the person THERE, not whoever was
+            # taken last (which kept a bystander once it had one - Herman vs Magnus 2026-11-29) and nobody when the
+            # analysis has no racer at this moment
+            if tp is None:
+                return None
+            exp, lim = (tp[0] * wB, tp[1] * hB), 120
+        elif seg_prev is not None and seg_age <= 3:
             exp, lim = seg_prev, 120
         elif tp is not None:
             exp, lim = (tp[0] * wB, tp[1] * hB), 260
@@ -963,7 +987,8 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
         stats.update(ghost="solid", **sam_stats)
     if lineA is not None:
         stats.update(lines=True, line_a_pct=round(100 * lineA.drawn / n, 1), line_b_pct=round(100 * lineB.drawn / n, 1),
-                     tail=[lineA.tail, lineB.tail], gap_s=st.get("gap"), ghost_still=st.get("ghost_still", 0))
+                     tail=[lineA.tail, lineB.tail], gap_s=st.get("gap"), ghost_still=st.get("ghost_still", 0),
+                     racer_switch=[an_a.get("switches", 0), an_b.get("switches", 0)])
     if st["frames"] < fps:
         raise OverlayError("The overlay would be shorter than one second.")
     if sum(lined) < SPOT_MIN_S * fps:

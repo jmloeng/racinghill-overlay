@@ -36,6 +36,12 @@ PULL_FAR = 0.2        # … and further than this from it, the whole picture is 
 PULL_NEAR = 0.08     # … and a person this close to it may be picked even if far from the one followed so far
 
 
+RIVAL_SLOW = float(os.environ.get("RACER_RIVAL_SLOW") or 0.5)   # the one followed moves less than this (body heights per ~0.4 s) …
+RIVAL_MIN = float(os.environ.get("RACER_RIVAL_MIN") or 0.8)     # … and another at least this much …
+RIVAL_K = float(os.environ.get("RACER_RIVAL_K") or 2.5)         # … and this many times more …
+RIVAL_S = float(os.environ.get("RACER_RIVAL_S") or 0.6)         # … for this long: the other one is the racer
+
+
 def apply(H, p):
     v = H @ np.array([p[0], p[1], 1.0])
     return v[0] / v[2], v[1] / v[2]
@@ -149,6 +155,12 @@ def analyse(path, t0, step_s, total, seg, track=None, progress=None, log=print, 
     hist = []                     # [(k, [(foot, h), ...])] every person seen, moved with the camera
     back = max(1, int(0.4 * fps))
     last, last_i, last_h, vel = None, -999, None, (0.0, 0.0)
+    # The racer is the one who MOVES (Herman vs Magnus, Hintertux GS 02.11, production job 2369a72d, found in the
+    # overlay review 2026-11-29): Magnus' video has 6-10 other people next to the course and the AI ZOOM track sat on
+    # them from start to end, so the one followed here was a bystander and the ghost was missing for 10 of 17 s.
+    # While the one followed hardly moves over the snow and somebody else clearly does, for RIVAL_S seconds on end,
+    # that somebody is the racer: switch. (Not with pull=True: there the coach's marked gates say where the racer is.)
+    mv_s, rival_n, switches = None, 0, 0
     T0 = time.time()
     for i in range(total):
         t = t0 + i * step_s
@@ -179,6 +191,10 @@ def analyse(path, t0, step_s, total, seg, track=None, progress=None, log=print, 
             # far from where the racer surely is, or nobody where we looked (the guess of where the racer went was
             # off — Hintertux 0225 lost the racer for 0.6 s before the finish): also look at the whole picture
             # (the crop's people stay candidates — the whole-picture pass can miss a small, blurred racer)
+            dets = dets + detect(seg, frame, None, None)
+        if not pull and prior is not None and mv_s is not None and mv_s < RIVAL_SLOW:
+            # the one followed hardly moves: look at the whole picture too, so a racer elsewhere is seen at all
+            # (the crop round the one followed never shows anyone else)
             dets = dets + detect(seg, frame, None, None)
         bg = skier_mask(g.shape)
         for (bx0, by0, bx1, by1), _, _, _ in dets:   # hide every person from the camera-motion estimate
@@ -236,6 +252,8 @@ def analyse(path, t0, step_s, total, seg, track=None, progress=None, log=print, 
                     score += 3 * np.hypot(ft[0] / W - tp[0], ft[1] / Hh - tp[1])
                 if mv is None:
                     score += 1
+                elif not pull:
+                    score -= 1.5 * min(mv, 2.0)            # starting / taking the racer back: the one who moves most
             if score < bscore:
                 best, bscore, best_mv = (d, ft, h), score, mv
         if best is None and lost:
@@ -243,6 +261,25 @@ def analyse(path, t0, step_s, total, seg, track=None, progress=None, log=print, 
             # best moving person now instead of waiting 0.6 s (Hintertux 0225 lost the racer at the finish gate)
             best = min(lost, key=lambda x: x[0])[1]
             best_mv = next((mv for d, ft, h, mv in cands if d is best[0]), None)
+        if not pull and best is not None and last is not None and recent:
+            mv_s = best_mv if (mv_s is None or best_mv is None) else 0.7 * mv_s + 0.3 * best_mv
+            rival = None
+            if mv_s is not None and mv_s < RIVAL_SLOW:
+                for d, ft, h, mv in cands:
+                    if d is best[0] or mv is None or mv < max(RIVAL_MIN, RIVAL_K * mv_s) or h < 0.35 * best[2]:
+                        continue
+                    if np.hypot(ft[0] - best[1][0], ft[1] - best[1][1]) < 1.5 * max(h, best[2]):
+                        continue                           # the same person seen twice, or right next to the one followed
+                    if rival is None or mv > rival[3]:
+                        rival = (d, ft, h, mv)
+            rival_n = rival_n + 1 if rival is not None else 0
+            if rival is not None and rival_n >= max(3, int(RIVAL_S * fps)):
+                log(f"raceline: frame {i}: the one followed hardly moves ({mv_s:.2f}), another does ({rival[3]:.2f}) - switching to that one")
+                best, best_mv = (rival[0], rival[1], rival[2]), rival[3]
+                last, mv_s, rival_n = None, None, 0        # a fresh start on the new one (no speed carried over)
+                switches += 1
+        elif best is None:
+            rival_n = 0
         foot = None
         if best is not None:
             d, foot, h = best
@@ -263,7 +300,7 @@ def analyse(path, t0, step_s, total, seg, track=None, progress=None, log=print, 
     # mv: how far the one followed moved over the snow in the last ~0.4 s, in body heights, measured against everyone
     # seen then (not only the one followed then: a coach next to where the racer was is ~0) — None = unknown
     return {"fps": fps, "size": (W or 0, Hh or 0), "Hs": Hs, "feet": feet, "boxes": boxes, "sure": sure_l, "mv": mvs,
-            "found": sum(f is not None for f in feet)}
+            "found": sum(f is not None for f in feet), "switches": switches}
 
 
 def chain(Hs, k, j):
