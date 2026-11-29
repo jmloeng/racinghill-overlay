@@ -163,6 +163,7 @@ def analyse(path, t0, step_s, total, seg, track=None, progress=None, log=print, 
     # While the one followed hardly moves over the snow and somebody else clearly does, for RIVAL_S seconds on end,
     # that somebody is the racer: switch. (Not with pull=True: there the coach's marked gates say where the racer is.)
     mv_s, rival_n, switches = None, 0, 0
+    no_tp = False                 # set once a switch has shown that the AI ZOOM track follows somebody else
     travel, slow_n = 0.0, 0       # how far the one followed has gone over the snow (body heights); frames it has been slow
     T0 = time.time()
     for i in range(total):
@@ -187,6 +188,8 @@ def analyse(path, t0, step_s, total, seg, track=None, progress=None, log=print, 
             cam = CamTrack(g.shape[1], g.shape[0])
         recent = i - last_i <= int(fps * 0.6)
         tp = track_pos(track, t)
+        if no_tp:
+            tp = None             # the track was on a bystander (we switched away from it): never steer by it again
         prior = (last[0] + vel[0], last[1] - (last_h or 100) * 0.5 + vel[1]) if (last is not None and recent) else None
         dets = detect(seg, frame, prior, last_h if recent else None)
         drift = pull and prior is not None and tp is not None and np.hypot(prior[0] / W - tp[0], prior[1] / Hh - tp[1]) > PULL_FAR
@@ -287,9 +290,12 @@ def analyse(path, t0, step_s, total, seg, track=None, progress=None, log=print, 
                 best, best_mv = (rival[0], rival[1], rival[2]), rival[3]
                 last, mv_s, rival_n = None, None, 0        # a fresh start on the new one (no speed carried over)
                 travel, slow_n = 0.0, 0
-                switches += 1
+                no_tp = not pull      # GPU worker, beta 2026-11-29: Magnus was lost for a moment 6 s later and the
+                switches += 1         # wrong track pulled the search back to a bystander for the rest of the run
         elif best is None:
             rival_n = 0
+        elif not pull and not recent:
+            mv_s, rival_n, travel, slow_n = None, 0, 0.0, 0   # found again after a gap: it has to prove itself anew
         foot = None
         if best is not None:
             d, foot, h = best
