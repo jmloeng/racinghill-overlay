@@ -161,6 +161,30 @@ def download_bunny(cdn, guid, referer, dest):
     return None
 
 
+ORIGINAL_MAX = 600 * 1024 * 1024  # bigger originals are read from Bunny's copy
+
+
+def download_original(sbu, path, dest):
+    """The uploaded file itself from the public Videos bucket. For BIB READING (2026-12-06 Grong test on beta: Bunny's
+    1080p copy at 3.8 Mbit/s found 11 of 26 bibs, the 16.8 Mbit/s originals 21 of 24 in November — small digits lose
+    their detail in Bunny's copy). Returns True when the file arrived."""
+    if not path:
+        return False
+    req = urllib.request.Request(f"{sbu}/storage/v1/object/public/Videos/{urllib.request.quote(path)}", headers={"User-Agent": "racinghill-worker"})
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            size = int(r.headers.get("Content-Length") or 0)
+            if size > ORIGINAL_MAX:
+                log("bib original too big", path, size)
+                return False
+            with open(dest, "wb") as f:
+                shutil.copyfileobj(r, f, 1 << 20)
+        return os.path.getsize(dest) > 10000
+    except Exception as e:  # noqa: BLE001
+        log("bib original", path, e)
+        return False
+
+
 def who(v, fallback):
     """the name burnt into an overlay: racer + run, e.g. "Birk · run 2" (owner 2026-11-29: full info on both racers)"""
     name = v.get("athlete") or fallback
@@ -375,22 +399,28 @@ def run_bib_job(j):
     vid = j["videoId"]
     t0 = time.time()
     tmp = tempfile.mkdtemp(prefix="bib_")
+    src = {}
 
     def save(body):
-        s, b = sb.patch(f"videos?id=eq.{vid}", {"bib_read": {"v": 1, "at": now(), **body}})
+        s, b = sb.patch(f"videos?id=eq.{vid}", {"bib_read": {"v": 1, "at": now(), **src, **body}})
         if s not in (200, 204):
             log("bib save", vid, s, b[:300] if isinstance(b, bytes) else b)
 
     try:
-        s, rows = sb.get(f"videos?id=eq.{vid}&select=id,session_id,bunny_id,bunny_status")
+        s, rows = sb.get(f"videos?id=eq.{vid}&select=id,session_id,bunny_id,bunny_status,storage_path")
         v = (rows or [None])[0]
         if not v or not v.get("bunny_id") or v.get("bunny_status") != "ready":
             return save({"status": "failed", "error": "not ready"})
         s, lst = sb.get(f"session_start_lists?session_id=eq.{v['session_id']}&select=bib&limit=1000")
         bibs = {r["bib"] for r in (lst or []) if isinstance(r.get("bib"), int)}
         path = os.path.join(tmp, "v.mp4")
-        if not download_bunny(j["cdnHost"], v["bunny_id"], j["referer"], path):
-            return save({"status": "failed", "error": "no stream file"})
+        if download_original(j["supabaseUrl"], v.get("storage_path"), path):
+            src["src"] = "original"
+        else:
+            q = download_bunny(j["cdnHost"], v["bunny_id"], j["referer"], path)
+            if not q:
+                return save({"status": "failed", "error": "no stream file"})
+            src["src"] = f"bunny {q}"
         cands, samples = BIB.racer_crops(path, bib_segmenter(), log=log)
         sets = BIB.tries(cands, samples)
         if not sets:
