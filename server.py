@@ -149,7 +149,9 @@ class Supa:
 
 
 def download_bunny(cdn, guid, referer, dest):
-    for q in ("1080p", "720p"):
+    # 480p / 360p: a low-resolution source (e.g. a video sent through WhatsApp, 860x480) gets no 720p/1080p MP4 at
+    # Bunny — before 2026-12-06 such an overlay failed with "Couldn't fetch video 1" (Nalovardo GS - Race 1).
+    for q in ("1080p", "720p", "480p", "360p"):
         req = urllib.request.Request(f"https://{cdn}/{guid}/play_{q}.mp4", headers={"Referer": referer})
         try:
             with urllib.request.urlopen(req, timeout=120) as r, open(dest, "wb") as f:
