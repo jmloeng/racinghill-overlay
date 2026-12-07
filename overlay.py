@@ -880,7 +880,10 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
                     lineB.draw(frame, BLUE_LINE, th_line, to_out_from_Awork @ H @ from_Bfull_to_Bwork)
                 lineA.draw(frame, RED_LINE, th_line, scale_mat(so))
                 gap = delta.step(k, scale_mat(so),
-                                 (to_out_from_Awork @ H @ from_Bfull_to_Bwork) if H is not None else None, oH)
+                                 (to_out_from_Awork @ H @ from_Bfull_to_Bwork) if H is not None else None, oH,
+                                 sure=status == "direct")
+                if k % max(1, int(fps / 2)) == 0:   # gap over time, for checking a wrong gap afterwards (stats)
+                    st.setdefault("gap_trace", []).append([round(k / fps, 1), None if gap is None else round(gap, 2), status[:1]])
             ghost_head = None
             vb = still_b.verdict(k, seg_res[3]) if (seg_res is not None and fb is not None) else "na"
             on_b = seg_res is not None and an_b is not None and an_b["boxes"][k] is not None and ghost_sam.iou(seg_res[3], an_b["boxes"][k]) > 0.2
@@ -987,7 +990,7 @@ def render(a_path, b_path, out_path, *, offset_s, start_a, track_a=None, track_b
         stats.update(ghost="solid", **sam_stats)
     if lineA is not None:
         stats.update(lines=True, line_a_pct=round(100 * lineA.drawn / n, 1), line_b_pct=round(100 * lineB.drawn / n, 1),
-                     tail=[lineA.tail, lineB.tail], gap_s=st.get("gap"), ghost_still=st.get("ghost_still", 0),
+                     tail=[lineA.tail, lineB.tail], gap_s=st.get("gap"), gap_trace=st.get("gap_trace", []), ghost_still=st.get("ghost_still", 0),
                      racer_switch=[an_a.get("switches", 0), an_b.get("switches", 0)])
     if st["frames"] < fps:
         raise OverlayError("The overlay would be shorter than one second.")

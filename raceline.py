@@ -506,9 +506,10 @@ class Delta:
     """Time gap between video 1's racer and the ghost at the same spot on the course, counted from the locked moment
     (the fixed point where both were lined up, gap 0). + = video 1 is behind.
     Followed step by step: j = the ghost's frame that matches video 1's racer now, i.e. the ghost's foot point closest
-    to video 1's racer. j never goes back, may stay at most 2 frames and goes forward at most 0.5 s per frame, with
-    a small pull towards an unchanged gap, so the zig-zag of the line crossing itself in the picture can't make it jump;
-    after 0.3 s without a match it looks within 2 s. Only points where the ghost moves count (not people standing).
+    to video 1's racer, searched only as far from "gap unchanged" as MAX_RATE allows since the last real match, with
+    a small pull towards an unchanged gap, so the zig-zag of the line crossing itself in the picture can't make it jump.
+    Only frames where the two runs are lined up by a real picture match count, and only points where the ghost moves
+    (not people standing).
     The ghost's whole analysed path is known in advance, so it also works while video 1 is ahead. No match: j moves on
     with the clock (gap unchanged)."""
 
@@ -525,16 +526,26 @@ class Delta:
         self.vals = []                          # (frame, gap s)
         self.shown = None
 
-    def step(self, k, MA, MB, h):
-        """MA / MB: video 1 / ghost frame coords -> output coords (MB None while the two aren't lined up)"""
+    # The gap may change at most this many seconds per second of video (0.5 = a racer losing half a second in one
+    # second — a big mistake). Nalovardo 2026-12-06 (Hansen vs William, fog): wrong matches (most likely while the two runs were
+    # only lined up by camera-motion guessing) pulled the gap from −0.10 to +1.90 in one second and on to +3.37, with
+    # the two racers side by side in the picture; the old 2 s search window could never find the way back.
+    MAX_RATE = 0.5
+
+    def step(self, k, MA, MB, h, sure=True):
+        """MA / MB: video 1 / ghost frame coords -> output coords (MB None while the two aren't lined up).
+        sure = the two runs were lined up by a real picture match this frame (not only bridged by camera motion):
+        only then can a match move the gap; otherwise it stays as it is."""
         fa = self.feetA[k] if k < len(self.feetA) else None
         jp = int(round(self.j))
         best = None
-        if MB is not None and fa is not None and k < len(self.G):
+        if MB is not None and sure and fa is not None and k < len(self.G):
             pa = np.float64(apply(MA, fa))
             Gk = self.G[k]
             wide = self.miss > 0.3 * self.fps
-            lo, hi = (jp - int(2 * self.fps), jp + int(2 * self.fps)) if wide else (jp, jp + 1 + int(0.5 * self.fps))
+            # window around "gap unchanged" (j + 1), as wide as the gap may have moved since the last real match
+            reach = max(1, int(self.MAX_RATE * (self.miss + 1)))
+            lo, hi = jp + 1 - reach, jp + 1 + reach
             for j in range(max(0, lo), min(len(self.feetB), hi + 1)):
                 if not self.okB[j]:
                     continue
