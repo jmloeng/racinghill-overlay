@@ -531,6 +531,7 @@ class Delta:
     # only lined up by camera-motion guessing) pulled the gap from −0.10 to +1.90 in one second and on to +3.37, with
     # the two racers side by side in the picture; the old 2 s search window could never find the way back.
     MAX_RATE = 0.5
+    MAX_REACH = 0.5    # s of missing matches that may add to the search window (0.25 s of gap at most per step)
 
     def step(self, k, MA, MB, h, sure=True):
         """MA / MB: video 1 / ghost frame coords -> output coords (MB None while the two aren't lined up).
@@ -543,8 +544,10 @@ class Delta:
             pa = np.float64(apply(MA, fa))
             Gk = self.G[k]
             wide = self.miss > 0.3 * self.fps
-            # window around "gap unchanged" (j + 1), as wide as the gap may have moved since the last real match
-            reach = max(1, int(self.MAX_RATE * (self.miss + 1)))
+            # window around "gap unchanged" (j + 1), as wide as the gap may have moved since the last real match — but
+            # never more than MAX_REACH: after 4.5 s of fog one "real" match 3 s back set the gap to +3.2 (2nd try,
+            # 2026-12-07), so after a long gap it walks back to the right value step by step instead of jumping
+            reach = max(1, int(self.MAX_RATE * min(self.miss + 1, self.MAX_REACH * self.fps)))
             lo, hi = jp + 1 - reach, jp + 1 + reach
             for j in range(max(0, lo), min(len(self.feetB), hi + 1)):
                 if not self.okB[j]:
